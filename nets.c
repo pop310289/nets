@@ -16,6 +16,7 @@
  *                 For an open net the places to look at first are printed, from the top layer down: where a group comes
  *                 nearest to the other groups of the name on each metal, and where it lies over or under them with no via between.
  *                 (The place where metal is missing cannot be read from the layout; these are where it most likely is.)
+ *   nets OUT.odb --texts      what text the index holds, per text layer and type: in the top cell, in cells below, examples
  *        FILE: more labels, one per line, METAL <tab> x <tab> y <tab> NAME (top coordinates; x and y are multiplied by N)
  *
  * Rules (the same as check.c --exact; with --box every shape counts as its box, like check.c without --exact):
@@ -3334,8 +3335,54 @@ static int cmp_lab_name(const void *a, const void *b) {
     return x->root < y->root ? -1 : x->root > y->root;
 }
 
+/* --texts: what text the index holds, per text layer and type: how much of it sits in the top cell and how much in cells below
+   (so that --label and --label-depth can be chosen without opening the layout) */
+static int list_texts(const char *in) {
+    db_open(&g_db, in);
+    if (!g_db.txt || !g_db.ntxt) { printf("no text in %s (an index built with --shapes holds the text of the layout)\n", in); return 0; }
+    u64 nc = g_db.h->ncell; u32 top = (u32)g_db.h->top;
+    double *inst = xcalloc(nc ? nc : 1, sizeof(double)); u32 *lev = xmalloc(4 * (nc ? nc : 1)), *deep = xcalloc(nc ? nc : 1, 4), *indeg = xcalloc(nc ? nc : 1, 4), *q = xmalloc(4 * (nc ? nc : 1)); u8 *seen = xcalloc(nc ? nc : 1, 1);
+    u64 nq = 0, h = 0; q[nq++] = top; seen[top] = 1;
+    for (; h < nq; h++) { const CellRec *c = &g_db.cell[q[h]]; for (u64 j = 0; j < c->np; j++) { u32 ch = g_db.pl[c->p0 + j].child; if (ch == NOCELL) continue; indeg[ch]++; if (!seen[ch]) { seen[ch] = 1; q[nq++] = ch; } } }
+    for (u64 k = 0; k < nc; k++) lev[k] = 0xffffffffu;
+    nq = 0; h = 0; q[nq++] = top; inst[top] = 1; lev[top] = 0;
+    for (; h < nq; h++) {         /* parents before children: how often a cell is placed in all, and how many levels below the top at least (lev) and at most (deep) */
+        u32 ci = q[h]; const CellRec *c = &g_db.cell[ci];
+        for (u64 j = 0; j < c->np; j++) {
+            const Place *p = &g_db.pl[c->p0 + j]; if (p->child == NOCELL) continue;
+            double m = p->rep ? (double)g_db.rep[p->rep - 1].nx * (double)g_db.rep[p->rep - 1].ny : 1.0;
+            inst[p->child] += inst[ci] * m; if (lev[ci] + 1 < lev[p->child]) lev[p->child] = lev[ci] + 1; if (deep[ci] + 1 > deep[p->child]) deep[p->child] = deep[ci] + 1;
+            if (!--indeg[p->child]) q[nq++] = p->child;
+        }
+    }
+    typedef struct { u32 l, t; u64 ntop, nrec, ncell, last; double placed; u32 near, far; const char *ex[3]; int nex; } TL;
+    TL *tl = NULL; u64 ntl = 0, ctl = 0, unplaced = 0;
+    for (u64 k = 0; k < g_db.ntxt; k++) {
+        const TextRow *r = &g_db.txt[k]; if (r->cell >= nc) die("the text in the index is damaged");
+        if (!seen[r->cell]) { unplaced++; continue; }
+        u64 z; for (z = 0; z < ntl; z++) if (tl[z].l == r->layer && tl[z].t == r->type) break;
+        if (z == ntl) { if (ntl == ctl) { ctl = ctl ? ctl * 2 : 16; tl = xrealloc(tl, sizeof(TL) * ctl); } memset(&tl[ntl], 0, sizeof(TL)); tl[ntl].l = r->layer; tl[ntl].t = r->type; tl[ntl].near = 0xffffffffu; tl[ntl].last = NOKEY; ntl++; }
+        TL *x = &tl[z]; const char *str = g_db.tstr + r->soff; int dup = 0;
+        for (int e = 0; e < x->nex; e++) if (!strcmp(x->ex[e], str)) dup = 1;
+        if (!dup && x->nex < 3) x->ex[x->nex++] = str;
+        if (r->cell == top) { x->ntop++; continue; }
+        x->nrec++; x->placed += inst[r->cell]; if (r->cell != x->last) { x->ncell++; x->last = r->cell; }
+        if (lev[r->cell] < x->near) x->near = lev[r->cell]; if (deep[r->cell] > x->far) x->far = deep[r->cell];
+    }
+    printf("text in %s, by text layer/type (give one to nets as --label LAYER/TYPE=METAL):\n", in);
+    for (u64 z = 0; z < ntl; z++) {
+        const TL *x = &tl[z]; printf("  %u/%u: %llu in the top cell", x->l, x->t, (unsigned long long)x->ntop);
+        if (x->nrec) printf("; %llu in %llu cell%s below, %.0f after every placement, %u to %u level%s down", (unsigned long long)x->nrec, (unsigned long long)x->ncell, x->ncell == 1 ? "" : "s", x->placed, x->near, x->far, x->far == 1 ? "" : "s");
+        else printf("; none below");
+        printf("; for example"); for (int e = 0; e < x->nex; e++) printf("%s %s", e ? "," : "", x->ex[e]); printf("\n");
+    }
+    if (unplaced) printf("  (%llu more in cells that are not placed under the top cell)\n", (unsigned long long)unplaced);
+    printf("--label-depth 0 takes only what is in the top cell; N takes what is at most N levels down; without it everything is taken.\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    const char *in = NULL, *labfile = NULL, *metals[MAXSHL], *vias[MAXSHL], *labs[MAXSHL], *asked[64]; int nmetal = 0, nvia = 0, nlabarg = 0, nnet = 0, brief = 0, jobs = 0; long labscale = 1;
+    const char *in = NULL, *labfile = NULL, *metals[MAXSHL], *vias[MAXSHL], *labs[MAXSHL], *asked[64]; int nmetal = 0, nvia = 0, nlabarg = 0, nnet = 0, brief = 0, jobs = 0, texts = 0; long labscale = 1;
     for (int k = 1; k < argc; k++) {
         const char *a = argv[k];
         if (!strcmp(a, "--metal") && k + 1 < argc) { if (nmetal == MAXSHL) die("too many --metal"); metals[nmetal++] = argv[++k]; }
@@ -3346,12 +3393,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--labels") && k + 1 < argc) labfile = argv[++k];
         else if (!strcmp(a, "--labels-scale") && k + 1 < argc) { labscale = atol(argv[++k]); if (labscale < 1) die("--labels-scale must be a positive whole number"); }
         else if (!strcmp(a, "--brief")) brief = 1;
+        else if (!strcmp(a, "--texts")) texts = 1;
         else if (!strcmp(a, "--box")) g_box_mode = 1;
         else if (!strcmp(a, "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
         else if (a[0] == '-' && a[1] == '-') die("unknown option %s", a);
         else if (!in) in = a; else die("too many arguments");
     }
-    if (!in || !nmetal) die("usage: nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]");
+    if (in && texts) return list_texts(in);
+    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]");
     if (jobs <= 0) { long ncpu = sysconf(_SC_NPROCESSORS_ONLN); jobs = ncpu > 0 ? (int)ncpu : 1; }
     g_jobs = jobs; g_keep_max = PAIR_KEEP_MAX / (u64)jobs; g_th = xcalloc((size_t)jobs, sizeof(Th)); for (int k = 0; k < jobs; k++) { g_th[k].q.db = &g_db; g_th[k].solo = NOCELL; }
     double t0 = now();
