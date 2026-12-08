@@ -2991,7 +2991,7 @@ static void label_task(void *vl, u64 chunk, int tid) {
 #ifndef FOLLOW_MAX
 #define FOLLOW_MAX 500000    /* shapes of one asked net after which the whole layout is worked out instead (a supply net: following it would cost more) */
 #endif
-typedef struct { u64 id; int lay; u32 np; i64 b[4]; u64 p0; } FShape;       /* a shape of the net, in top coordinates; np pieces at p0 (0 = the box is the shape) */
+typedef struct { u64 id; int lay; u32 np; i64 b[4]; u64 p0, par; } FShape;  /* a shape of the net, in top coordinates; np pieces at p0 (0 = the box is the shape); par = the shape it was reached from (NOKEY: the first of its group) */
 typedef struct { u64 *key; u32 *grp; u64 cap, n; FShape *q; u64 nq, cq; i64 *pc; u64 npc, cpc; i64 bb[MAXSHL][4]; u8 hasbb[MAXSHL]; u64 *gs; u64 ng, cg; } Follow;      /* gs: per group reached: first shape, end, 1 = not all of it was fetched, its number */
 typedef struct { const char *name; u64 groups, nfloat, nlabel; const char **other; u64 nother, cother; char *gap; u64 ngap, cgap; } NetRes;
 static u32 fset_get(const Follow *f, u64 id) {      /* 0 = not reached, else group + 1 */
@@ -3010,7 +3010,7 @@ static void fset_put(Follow *f, u64 id, u32 g) {
 static void follow_add(Follow *f, const Leaf *lf, const i64 *pc, int lay, u32 g) {
     fset_put(f, lf->id, g);
     if (f->nq == f->cq) { f->cq = f->cq ? f->cq * 2 : 256; f->q = xrealloc(f->q, sizeof(FShape) * f->cq); }
-    FShape *s = &f->q[f->nq++]; s->id = lf->id; s->lay = lay; s->np = lf->np; memcpy(s->b, lf->b, sizeof s->b); s->p0 = f->npc;
+    FShape *s = &f->q[f->nq++]; s->id = lf->id; s->lay = lay; s->np = lf->np; memcpy(s->b, lf->b, sizeof s->b); s->p0 = f->npc; s->par = NOKEY;
     if (lf->np) { if (f->npc + lf->np > f->cpc) { f->cpc = (f->npc + lf->np) * 2; f->pc = xrealloc(f->pc, 64 * f->cpc); } memcpy(f->pc + 8 * f->npc, pc + 8 * lf->p0, 64 * (u64)lf->np); f->npc += lf->np; }
     i64 *bb = f->bb[lay];
     if (!f->hasbb[lay]) { memcpy(bb, lf->b, 32); f->hasbb[lay] = 1; }
@@ -3031,7 +3031,7 @@ static int follow_flood(Follow *f, Th *th, u32 top, u64 from, u32 g, u64 lim) {
                 const Leaf *l = &th->la.v[z]; if (l->id == s.id || fset_get(f, l->id)) continue;
                 if (!(area[k] ? rel_area(s.b, l->b) : rel_touch(s.b, l->b))) continue;
                 if (l->np || s.np) { i64 qs[8], qb[8]; th->tests++; if (!s.np) box_quad(s.b, qs); if (!l->np) box_quad(l->b, qb); if (!rel_pieces(s.np ? f->pc + 8 * s.p0 : qs, s.np ? s.np : 1, l->np ? th->la.pc + 8 * l->p0 : qb, l->np ? l->np : 1, area[k])) continue; }
-                follow_add(f, l, th->la.pc, other[k], g);
+                follow_add(f, l, th->la.pc, other[k], g); f->q[f->nq - 1].par = h;
                 if (f->nq > lim) return 0;
             }
         }
@@ -3095,6 +3095,9 @@ static void grp_note(Follow *f, u64 from, int part, u32 g) {
 #endif
 #ifndef GAP_LAYER_MAX
 #define GAP_LAYER_MAX 1000000
+#endif
+#ifndef GAP_NETS
+#define GAP_NETS 10        /* open names of the usual report that get their nearest places (ask for any other with --net) */
 #endif
 #ifndef GAP_SRC_MAX
 #define GAP_SRC_MAX 50000
@@ -3160,25 +3163,39 @@ static void gap_layer(const GapCtx *c, Th *th, const FShape *src, u64 nsrc, cons
     }
     best->found = 0;
 }
-/* the shapes src (all on metal m, of group g) that lie over or under another group of the net on metal other: no via joins them there */
+/* how many separate places a list of rectangles (4 numbers each) covers: rectangles that overlap or touch are one place. at = the middle of the first one */
+static int cmp_rect(const void *a, const void *b) { const i64 *x = a, *y = b; for (int k = 0; k < 4; k++) if (x[k] != y[k]) return x[k] < y[k] ? -1 : 1; return 0; }
+static u64 rect_places(i64 *r, u64 n, i64 *at) {
+    if (!n) return 0;
+    qsort(r, n, 32, cmp_rect); at[0] = r[0] + (r[2] - r[0]) / 2; at[1] = r[1] + (r[3] - r[1]) / 2;
+    u64 *par = xmalloc(8 * n), places = n; for (u64 k = 0; k < n; k++) par[k] = k;
+    for (u64 i = 0; i < n; i++) for (u64 j = i + 1; j < n && r[4 * j] <= r[4 * i + 2]; j++) {
+        if (r[4 * j + 1] > r[4 * i + 3] || r[4 * i + 1] > r[4 * j + 3]) continue;
+        u64 a = i, b = j; while (par[a] != a) a = par[a] = par[par[a]]; while (par[b] != b) b = par[b] = par[par[b]];
+        if (a != b) { par[a] = b; places--; }
+    }
+    free(par); return places;
+}
+/* the shapes src (all on metal m, of group g) that lie over or under another group of the net on metal other: no via joins them there.
+   Counted as places: where several shapes are stacked on the same spot, that is one place to look at. */
 static void gap_via(const GapCtx *c, Th *th, const FShape *src, u64 nsrc, const i64 *pc, u32 g, int other, u64 *cnt, i64 *at) {
-    *cnt = 0;
+    i64 *r = NULL; u64 nr = 0, cr = 0;
     for (u64 h = 0; h < nsrc; h++) {
         const FShape *s = &src[h];
         Walk w; memset(&w, 0, sizeof w); w.th = th; w.lay = other; w.mode = 0; w.out = &th->la; th->la.n = 0; th->la.npc = 0; walk_cell(&w, c->top, s->b);
         for (u64 z = 0; z < th->la.n; z++) {
             const Leaf *l = &th->la.v[z]; u32 og = gap_group(c, l->id); if (!og || og == g) continue;
-            u32 na = s->np ? s->np : 1, nb = l->np ? l->np : 1; int hit = 0;
-            for (u32 i = 0; i < na && !hit; i++) for (u32 j = 0; j < nb && !hit; j++) {
+            u32 na = s->np ? s->np : 1, nb = l->np ? l->np : 1;
+            for (u32 i = 0; i < na; i++) for (u32 j = 0; j < nb; j++) {
                 i64 ba[4], bb[4];
                 if (s->np) piece_box(pc + 8 * (s->p0 + i), ba); else memcpy(ba, s->b, 32);
                 if (l->np) piece_box(th->la.pc + 8 * (l->p0 + j), bb); else memcpy(bb, l->b, 32);
                 i64 x0 = ba[0] > bb[0] ? ba[0] : bb[0], y0 = ba[1] > bb[1] ? ba[1] : bb[1], x1 = ba[2] < bb[2] ? ba[2] : bb[2], y1 = ba[3] < bb[3] ? ba[3] : bb[3];
-                if (x0 < x1 && y0 < y1) { hit = 1; if (!*cnt) { at[0] = x0 + (x1 - x0) / 2; at[1] = y0 + (y1 - y0) / 2; } }
+                if (x0 < x1 && y0 < y1) { if (nr == cr) { cr = cr ? cr * 2 : 64; r = xrealloc(r, 32 * cr); } i64 *o = r + 4 * nr++; o[0] = x0; o[1] = y0; o[2] = x1; o[3] = y1; }
             }
-            if (hit) (*cnt)++;
         }
     }
+    *cnt = rect_places(r, nr, at); free(r);
 }
 /* the metals from the top one down: a metal is above the metals its vias go down to; metals no via orders keep the order they were given in */
 static int metals_top_down(int *ord) {
@@ -3241,13 +3258,63 @@ static void gap_report(const GapCtx *c, Th *th, NetRes *r) {
     free(lay); free(layhas); free(src);
 }
 
+/* ---- a short: the way from one name to the other ----
+   Which shape is the wrong one cannot be read from the layout: every shape on the way is drawn metal. What can be told is where to look.
+   The shapes of a group were reached one from another, starting at the first label of the asked name: each remembers the shape it was
+   reached from, so every shape has a way back to that label. The labels of the asked name span a part of the group that surely is its
+   own metal (the ways from each of them back to the first one); the labels of the other name do the same around the place where their
+   ways meet. The chain printed runs from the asked name's part to that meeting place: the join is on it. With one label each it is
+   simply the whole way between the two labels. (A net joined in several places has several such chains: one is shown.) */
+#ifndef SHORT_LIST
+#define SHORT_LIST 12
+#endif
+#ifndef SHORT_NAMES
+#define SHORT_NAMES 8
+#endif
+typedef struct { const char *name; u64 qi; u64 lab; } OLab;      /* a label of another name on shape q[qi] of the net */
+static void short_trace(Follow *f, const Label *lb, NetRes *r, const u64 *aqi, const u64 *alab, u64 na, const OLab *ol, u64 nol) {
+    u8 *ina = xcalloc(f->nq ? f->nq : 1, 1); u32 *cnt = xcalloc(f->nq ? f->nq : 1, 4); u64 *mine = xmalloc(8 * (nol ? nol : 1)), *chain = NULL, cchain = 0;
+    for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) {
+        const char *o = r->other[z]; u64 first = NOKEY;
+        for (u64 k = 0; k < nol; k++) if (!strcmp(ol[k].name, o)) { first = k; break; }
+        if (first == NOKEY) continue;
+        u32 g = fset_get(f, f->q[ol[first].qi].id); const u64 *gr = NULL; for (u64 k = 0; k < f->ng; k++) if ((u32)f->gs[4 * k + 3] == g) gr = f->gs + 4 * k;
+        if (!gr) continue;
+        u64 root = gr[0], seedlab = NOKEY, nm = 0;
+        for (u64 k = 0; k < na; k++) if (aqi[k] >= gr[0] && aqi[k] < gr[1]) { if (aqi[k] == root && seedlab == NOKEY) seedlab = alab[k]; for (u64 v = aqi[k]; v != NOKEY && !ina[v]; v = f->q[v].par) ina[v] = 1; }
+        for (u64 k = 0; k < nol; k++) if (!strcmp(ol[k].name, o) && ol[k].qi >= gr[0] && ol[k].qi < gr[1]) { u64 d; for (d = 0; d < nm; d++) if (mine[d] == ol[k].qi) break; if (d == nm) mine[nm++] = ol[k].qi; }
+        for (u64 k = 0; k < nm; k++) for (u64 v = mine[k]; v != NOKEY; v = f->q[v].par) cnt[v]++;
+        u64 meet = mine[0]; while (cnt[meet] < nm) meet = f->q[meet].par;          /* where the ways of the other name's labels come together */
+        u64 n = 0; for (u64 v = meet;; v = f->q[v].par) { if (n == cchain) { cchain = cchain ? cchain * 2 : 64; chain = xrealloc(chain, 8 * cchain); } chain[n++] = v; if (ina[v]) break; }
+        const Label *la = seedlab == NOKEY ? NULL : &lb[seedlab], *lo = &lb[ol[first].lab];
+        res_printf(r, "  short with %s:", o);
+        if (la) res_printf(r, " %s is labelled on %s at (%lld, %lld),", r->name, g_lay[la->metal].name, (long long)la->x, (long long)la->y);
+        res_printf(r, " %s on %s at (%lld, %lld); the join is on this chain of %llu shape%s, %s side first\n", o, g_lay[lo->metal].name, (long long)lo->x, (long long)lo->y, (unsigned long long)n, n == 1 ? "" : "s", r->name);
+        for (u64 k = n; k-- > 0;) {
+            u64 pos = n - 1 - k;
+            if (n > (u64)SHORT_LIST && pos == (u64)SHORT_LIST / 2) { res_printf(r, "    ... %llu more ...\n", (unsigned long long)(n - (u64)SHORT_LIST)); k = (u64)SHORT_LIST / 2; continue; }
+            const FShape *q = &f->q[chain[k]];
+            res_printf(r, "    %s (%lld, %lld)-(%lld, %lld)\n", g_lay[q->lay].name, (long long)q->b[0], (long long)q->b[1], (long long)q->b[2], (long long)q->b[3]);
+        }
+        if (n == 1) res_printf(r, "    (the labels of both names lie around this shape: their metal is one and the same here, so the join cannot be narrowed down further)\n");
+        for (u64 k = 0; k < nm; k++) for (u64 v = mine[k]; v != NOKEY; v = f->q[v].par) cnt[v] = 0;
+        for (u64 k = 0; k < na; k++) if (aqi[k] >= gr[0] && aqi[k] < gr[1]) for (u64 v = aqi[k]; v != NOKEY && ina[v]; v = f->q[v].par) ina[v] = 0;
+    }
+    free(ina); free(cnt); free(mine); free(chain);
+}
+typedef struct { u64 id, qi; } IdQ;
+static int cmp_idq(const void *a, const void *b) { u64 x = ((const IdQ *)a)->id, y = ((const IdQ *)b)->id; return x < y ? -1 : x > y; }
+static u64 idq_find(const IdQ *t, u64 n, u64 id) { u64 lo = 0, hi = n; while (lo < hi) { u64 mid = (lo + hi) / 2; if (t[mid].id < id) lo = mid + 1; else hi = mid; } return lo < n && t[lo].id == id ? t[lo].qi : NOKEY; }
+
 /* 1 = answered; 0 = the net is too large to follow */
 static int follow_net(Label *lb, u64 nlb, u32 top, NetRes *r, u64 *nshape) {
     Follow f; memset(&f, 0, sizeof f); Th *th = &g_th[0]; int ok = 1;
+    u64 *aid = NULL, *alab = NULL, na = 0, ca = 0; OLab *ol = NULL; u64 nol = 0, col = 0, *oid = NULL;
     for (u64 k = 0; k < nlb && ok; k++) {
         if (strcmp(lb[k].name, r->name)) continue;
         r->nlabel++; u64 id = point_id(th, top, lb[k].metal, lb[k].x, lb[k].y);
         if (id == NOKEY) { r->nfloat++; continue; }
+        if (na == ca) { ca = ca ? ca * 2 : 16; aid = xrealloc(aid, 8 * ca); alab = xrealloc(alab, 8 * ca); } aid[na] = id; alab[na++] = k;
         if (fset_get(&f, id)) continue;
         /* a new group: fetch the shape itself (box and pieces), then everything joined to it */
         r->groups++; u64 from = follow_seed(&f, th, top, &lb[k], id, (u32)r->groups);
@@ -3264,11 +3331,21 @@ static int follow_net(Label *lb, u64 nlb, u32 top, NetRes *r, u64 *nshape) {
         for (u64 cy = cy0; cy <= cy1; cy++) for (u64 e = g->off[cy * g->gnx + cx0]; e < g->off[cy * g->gnx + cx1 + 1]; e++) {
             const Label *l = &lb[g->ent[e]];
             if (l->x < s->b[0] || l->x > s->b[2] || l->y < s->b[1] || l->y > s->b[3] || !strcmp(l->name, r->name)) continue;
-            u64 id = point_id(th, top, l->metal, l->x, l->y); if (id != NOKEY && fset_get(&f, id)) res_other(r, l->name);
+            u64 id = point_id(th, top, l->metal, l->x, l->y); if (id == NOKEY || !fset_get(&f, id)) continue;
+            res_other(r, l->name);
+            if (nol == col) { col = col ? col * 2 : 16; ol = xrealloc(ol, sizeof(OLab) * col); oid = xrealloc(oid, 8 * col); } ol[nol].name = l->name; ol[nol].lab = g->ent[e]; oid[nol++] = id;
         }
     }
+    res_tidy(r);
+    if (ok && r->nother) {       /* the way from this name to each of the others */
+        IdQ *t = xmalloc(sizeof(IdQ) * (f.nq ? f.nq : 1)); for (u64 h = 0; h < f.nq; h++) { t[h].id = f.q[h].id; t[h].qi = h; }
+        qsort(t, f.nq, sizeof(IdQ), cmp_idq);
+        for (u64 k = 0; k < na; k++) aid[k] = idq_find(t, f.nq, aid[k]);
+        for (u64 k = 0; k < nol; k++) ol[k].qi = idq_find(t, f.nq, oid[k]);
+        free(t); short_trace(&f, lb, r, aid, alab, na, ol, nol);
+    }
     if (ok && r->groups > 1) { GapCtx c = {0, &f, NULL, 0, top}; gap_report(&c, th, r); }
-    *nshape += f.nq; free(f.key); free(f.grp); free(f.q); free(f.pc); free(f.gs); res_tidy(r);
+    *nshape += f.nq; free(f.key); free(f.grp); free(f.q); free(f.pc); free(f.gs); free(aid); free(alab); free(ol); free(oid);
     return ok;
 }
 /* the same answer from the groups of the whole layout (lb[].root and lb[].hit are set) */
@@ -3302,6 +3379,7 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
         free(seen); free(f.key); free(f.grp); free(f.q); free(f.pc); free(f.gs);
     }
     free(roots); res_tidy(r);
+    for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) res_printf(r, "  short with %s: the way is not traced (the whole layout was worked out because a net asked for is too large to follow)\n", r->other[z]);
 }
 static void remarks(u64 nlb) {
     u64 n_box = 0; for (int k = 0; k < g_jobs; k++) n_box += g_th[k].boxonly;
@@ -3328,11 +3406,14 @@ static int cmp_lab_root(const void *a, const void *b) {
     const Label *x = a, *y = b; if (x->hit != y->hit) return y->hit - x->hit;
     if (x->root != y->root) return x->root < y->root ? -1 : 1;
     int c = strcmp(x->name, y->name); if (c) return c;
-    if (x->x != y->x) return x->x < y->x ? -1 : 1; return x->y < y->y ? -1 : x->y > y->y;
+    if (x->x != y->x) return x->x < y->x ? -1 : 1; if (x->y != y->y) return x->y < y->y ? -1 : 1;
+    return x->metal - y->metal;
 }
 static int cmp_lab_name(const void *a, const void *b) {
     const Label *x = a, *y = b; int c = strcmp(x->name, y->name); if (c) return c;
-    return x->root < y->root ? -1 : x->root > y->root;
+    if (x->root != y->root) return x->root < y->root ? -1 : 1;
+    if (x->x != y->x) return x->x < y->x ? -1 : 1; if (x->y != y->y) return x->y < y->y ? -1 : 1;      /* a full order: what is printed must not depend on how the library sorts equal keys */
+    return x->metal - y->metal;
 }
 
 /* --texts: what text the index holds, per text layer and type: how much of it sits in the top cell and how much in cells below
@@ -3619,10 +3700,15 @@ int main(int argc, char **argv) {
                 printf("OPEN  %s is on %llu separate groups, for example at", byname[i].name, (unsigned long long)groups);
                 for (u64 z = i, shown = 0; z < j && shown < 4; z++) if (z == i || byname[z].root != byname[z - 1].root) { printf(" (%lld, %lld)", (long long)byname[z].x, (long long)byname[z].y); shown++; }
                 printf("\n");
+                if (nopen <= (u64)GAP_NETS) {      /* where its groups come nearest to each other: only the labels of this name are handed over */
+                    NetRes rr; memset(&rr, 0, sizeof rr); rr.name = byname[i].name; filter_net(byname + i, j - i, &rr, (u32)g_db.h->top);
+                    if (rr.gap) fputs(rr.gap, stdout); free(rr.gap); free(rr.other);
+                }
             }
         }
         i = j;
     }
+    if (!brief && nopen > (u64)GAP_NETS) printf("(nearest places are given for the first %d open names; for another one: --net NAME)\n", GAP_NETS);
     if (!brief) for (u64 k = nhit; k < nlb; k++) printf("FLOAT label %s for %s at (%lld, %lld) is not on any %s shape\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y, g_lay[lb[k].metal].name);
     if (brief) {
         printf("shapes: ");
