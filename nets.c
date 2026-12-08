@@ -8,7 +8,7 @@
  *                [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]
  *        --label L/T=METAL: the text of layer L, type T names the METAL shape under its point. The text was stored in the index
  *                 by build --shapes; text inside a placed cell counts once for every placement of that cell.
- *                 --label-depth N: only text at most N levels below the top (0 = the top cell alone).
+ *                 --label-depth N: only text at most N levels below the top (0 = the top cell alone); all = every level, as without it.
  *        --net NAME: only this net (may be repeated). It is followed outward from its labels, shape by shape, and the rest of the
  *                 layout is not worked out; a net with very many shapes (a supply net) is answered from the whole layout instead.
  *                 Reported: the number of separate groups its labels are on (more than one = open) and the other names found on
@@ -3146,7 +3146,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--metal") && k + 1 < argc) { if (nmetal == MAXSHL) die("too many --metal"); metals[nmetal++] = argv[++k]; }
         else if (!strcmp(a, "--via") && k + 1 < argc) { if (nvia == MAXSHL) die("too many --via"); vias[nvia++] = argv[++k]; }
         else if (!strcmp(a, "--label") && k + 1 < argc) { if (nlabarg == MAXSHL) die("too many --label"); labs[nlabarg++] = argv[++k]; }
-        else if (!strcmp(a, "--label-depth") && k + 1 < argc) { char *e; g_label_depth = strtol(argv[++k], &e, 10); if (*e || e == argv[k] || g_label_depth < 0) die("--label-depth must be a whole number, 0 or more"); }
+        else if (!strcmp(a, "--label-depth") && k + 1 < argc) { char *e; k++; if (!strcmp(argv[k], "all")) g_label_depth = -1; else { g_label_depth = strtol(argv[k], &e, 10); if (*e || e == argv[k] || g_label_depth < 0) die("--label-depth must be a whole number, 0 or more, or all"); } }
         else if (!strcmp(a, "--net") && k + 1 < argc) { if (nnet == 64) die("too many --net"); asked[nnet++] = argv[++k]; }
         else if (!strcmp(a, "--labels") && k + 1 < argc) labfile = argv[++k];
         else if (!strcmp(a, "--labels-scale") && k + 1 < argc) { labscale = atol(argv[++k]); if (labscale < 1) die("--labels-scale must be a positive whole number"); }
@@ -3156,7 +3156,7 @@ int main(int argc, char **argv) {
         else if (a[0] == '-' && a[1] == '-') die("unknown option %s", a);
         else if (!in) in = a; else die("too many arguments");
     }
-    if (!in || !nmetal) die("usage: nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N] [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]");
+    if (!in || !nmetal) die("usage: nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]");
     if (jobs <= 0) { long ncpu = sysconf(_SC_NPROCESSORS_ONLN); jobs = ncpu > 0 ? (int)ncpu : 1; }
     g_jobs = jobs; g_keep_max = PAIR_KEEP_MAX / (u64)jobs; g_th = xcalloc((size_t)jobs, sizeof(Th)); for (int k = 0; k < jobs; k++) { g_th[k].q.db = &g_db; g_th[k].solo = NOCELL; }
     double t0 = now();
