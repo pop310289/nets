@@ -3710,6 +3710,7 @@ int main(int argc, char **argv) {
     }
     if (!brief && nopen > (u64)GAP_NETS) printf("(nearest places are given for the first %d open names; for another one: --net NAME)\n", GAP_NETS);
     if (!brief) for (u64 k = nhit; k < nlb; k++) printf("FLOAT label %s for %s at (%lld, %lld) is not on any %s shape\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y, g_lay[lb[k].metal].name);
+    if (!brief) printf("groups with a label: %llu\n", (unsigned long long)ng);
     if (brief) {
         printf("shapes: ");
         for (int l = 0; l < g_nlay; l++) printf("%s%s %llu", l ? ", " : "", g_lay[l].name, (unsigned long long)flat[(u64)top * g_nlay + l]);
