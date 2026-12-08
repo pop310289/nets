@@ -17,6 +17,9 @@
  *                 nearest to the other groups of the name on each metal, and where it lies over or under them with no via between.
  *                 (The place where metal is missing cannot be read from the layout; these are where it most likely is.)
  *   nets OUT.odb --texts      what text the index holds, per text layer and type: in the top cell, in cells below, examples
+ *                 With another name on its metal (a short) the chain of shapes between the two names is printed: the join is on it.
+ *        --follow-max N: follow a net of up to N shapes (default 500000) instead of working out the whole layout: needed for the chain
+ *                 of a short between large nets (supply nets); about 100 bytes and a few microseconds per shape.
  *        FILE: more labels, one per line, METAL <tab> x <tab> y <tab> NAME (top coordinates; x and y are multiplied by N)
  *
  * Rules (the same as check.c --exact; with --box every shape counts as its box, like check.c without --exact):
@@ -2991,6 +2994,7 @@ static void label_task(void *vl, u64 chunk, int tid) {
 #ifndef FOLLOW_MAX
 #define FOLLOW_MAX 500000    /* shapes of one asked net after which the whole layout is worked out instead (a supply net: following it would cost more) */
 #endif
+static u64 g_follow_max = FOLLOW_MAX;      /* --follow-max N: follow a larger net all the same (slow and large: about 100 bytes and a few microseconds per shape) */
 typedef struct { u64 id; int lay; u32 np; i64 b[4]; u64 p0, par; } FShape;  /* a shape of the net, in top coordinates; np pieces at p0 (0 = the box is the shape); par = the shape it was reached from (NOKEY: the first of its group) */
 typedef struct { u64 *key; u32 *grp; u64 cap, n; FShape *q; u64 nq, cq; i64 *pc; u64 npc, cpc; i64 bb[MAXSHL][4]; u8 hasbb[MAXSHL]; u64 *gs; u64 ng, cg; } Follow;      /* gs: per group reached: first shape, end, 1 = not all of it was fetched, its number */
 typedef struct { const char *name; u64 groups, nfloat, nlabel; const char **other; u64 nother, cother; char *gap; u64 ngap, cgap; } NetRes;
@@ -3296,7 +3300,7 @@ static void short_trace(Follow *f, const Label *lb, NetRes *r, const u64 *aqi, c
             const FShape *q = &f->q[chain[k]];
             res_printf(r, "    %s (%lld, %lld)-(%lld, %lld)\n", g_lay[q->lay].name, (long long)q->b[0], (long long)q->b[1], (long long)q->b[2], (long long)q->b[3]);
         }
-        if (n == 1) res_printf(r, "    (the labels of both names lie around this shape: their metal is one and the same here, so the join cannot be narrowed down further)\n");
+        if (n == 1) res_printf(r, "    (this one shape carries labels of both names, or sits where their metal is one and the same: look at it first; it cannot be narrowed down further)\n");
         for (u64 k = 0; k < nm; k++) for (u64 v = mine[k]; v != NOKEY; v = f->q[v].par) cnt[v] = 0;
         for (u64 k = 0; k < na; k++) if (aqi[k] >= gr[0] && aqi[k] < gr[1]) for (u64 v = aqi[k]; v != NOKEY && ina[v]; v = f->q[v].par) ina[v] = 0;
     }
@@ -3318,7 +3322,7 @@ static int follow_net(Label *lb, u64 nlb, u32 top, NetRes *r, u64 *nshape) {
         if (fset_get(&f, id)) continue;
         /* a new group: fetch the shape itself (box and pieces), then everything joined to it */
         r->groups++; u64 from = follow_seed(&f, th, top, &lb[k], id, (u32)r->groups);
-        ok = follow_flood(&f, th, top, from, (u32)r->groups, (u64)FOLLOW_MAX); grp_note(&f, from, !ok, (u32)r->groups);
+        ok = follow_flood(&f, th, top, from, (u32)r->groups, g_follow_max); grp_note(&f, from, !ok, (u32)r->groups);
     }
     /* other names on the shapes of this net: the labels inside the box of each reached metal shape; such a label belongs to the net
        when the shape it names (the same rule as everywhere: point_id) is one of the reached shapes */
@@ -3379,7 +3383,7 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
         free(seen); free(f.key); free(f.grp); free(f.q); free(f.pc); free(f.gs);
     }
     free(roots); res_tidy(r);
-    for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) res_printf(r, "  short with %s: the way is not traced (the whole layout was worked out because a net asked for is too large to follow)\n", r->other[z]);
+    for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) res_printf(r, "  short with %s: the way is not traced (the whole layout was worked out because a net asked for is too large to follow; --follow-max N follows it all the same)\n", r->other[z]);
 }
 static void remarks(u64 nlb) {
     u64 n_box = 0; for (int k = 0; k < g_jobs; k++) n_box += g_th[k].boxonly;
@@ -3474,6 +3478,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--labels") && k + 1 < argc) labfile = argv[++k];
         else if (!strcmp(a, "--labels-scale") && k + 1 < argc) { labscale = atol(argv[++k]); if (labscale < 1) die("--labels-scale must be a positive whole number"); }
         else if (!strcmp(a, "--brief")) brief = 1;
+        else if (!strcmp(a, "--follow-max") && k + 1 < argc) { char *e; g_follow_max = strtoull(argv[++k], &e, 10); if (*e || e == argv[k]) die("--follow-max must be a whole number"); }
         else if (!strcmp(a, "--texts")) texts = 1;
         else if (!strcmp(a, "--box")) g_box_mode = 1;
         else if (!strcmp(a, "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
@@ -3481,7 +3486,7 @@ int main(int argc, char **argv) {
         else if (!in) in = a; else die("too many arguments");
     }
     if (in && texts) return list_texts(in);
-    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]");
+    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--brief] [--box] [--jobs N]");
     if (jobs <= 0) { long ncpu = sysconf(_SC_NPROCESSORS_ONLN); jobs = ncpu > 0 ? (int)ncpu : 1; }
     g_jobs = jobs; g_keep_max = PAIR_KEEP_MAX / (u64)jobs; g_th = xcalloc((size_t)jobs, sizeof(Th)); for (int k = 0; k < jobs; k++) { g_th[k].q.db = &g_db; g_th[k].solo = NOCELL; }
     double t0 = now();
