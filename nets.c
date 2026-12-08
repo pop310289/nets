@@ -47,8 +47,9 @@
  *   to the strip its lower corner is in), and nothing of that pair is kept for reuse.
  *   Threads: while a cell is handled the threads only read (the index, the finished tables of the children) and
  *   each collects the contacts it finds; one thread then writes them into the table of that cell.
- * Limits: an outline that cannot be cut (it touches itself) is treated as its box (counted and printed); two
- * non-rectangles of one cell with exactly the same layer and box share one outline.
+ * Limits: an outline that cannot be cut (it touches itself) is treated as its box (counted and printed). Non-rectangles of
+ * one cell with exactly the same layer and box are one row of the index: each gets its own polygon of that row, except when
+ * one of them is a path with bends, where the union stands for all of them (they overlap anyway, see g_sub).
  */
 #ifndef BUILD_TABLE
 #define TABLE_NO_MAIN
@@ -2058,6 +2059,12 @@ static const OddRow *g_orow; static const char *g_ostr; static u64 g_norow;
 static Out *g_out; static i64 *g_piece; static u64 g_npiece, g_cpiece;
 static u64 *g_rowtab, g_rowmask;                        /* (cell, layer, box) -> row + 1 */
 static u8 *g_oddbit;                                    /* per stored shape: it has a row */
+/* Several shapes of one cell with the same layer and box have one row, with the polygons of all of them. When the row has exactly one polygon
+   per shape, every shape gets its own (which of them gets which does not matter: nothing else tells them apart); the row is then 'split':
+   state 3, p0 = first of its outlines in g_sub, and g_subtab says which one a stored shape has. Otherwise one of the shapes is a path with
+   bends, cut into rectangles: a right-angled shape that reaches all four sides of the box overlaps every other shape that does, so the
+   shapes of the row are joined anyway and the union is their outline. */
+static Out *g_sub; static u64 g_nsub; static u64 *g_subtab, g_submask;      /* stored shape + 1 -> index in g_sub + 1 (two words per slot) */
 static inline u64 row_hash(u64 cell, u64 li, const i64 *b) { u64 h = cell * 0x9e3779b97f4a7c15ull + li; for (int k = 0; k < 4; k++) h = (h ^ (u64)b[k]) * 0xff51afd7ed558ccdull; return h ^ (h >> 31); }
 static u64 row_of(u64 cell, u64 li, const i64 *b) {
     for (u64 h = row_hash(cell, li, b) & g_rowmask;; h = (h + 1) & g_rowmask) {
@@ -2139,13 +2146,22 @@ static int poly_rects(const i64 *v, u64 n, u64 first) {
     }
     free(ys); free(xs); return 1;
 }
+static u64 *g_pend; static u64 g_npend, g_cpend;        /* number of pieces after each polygon of the row cut last */
 static const Out *row_pieces(u64 row) {
     Out *o = &g_out[row]; if (o->state) return o;
+    g_npend = 0;
     const OddRow *r = &g_orow[row]; o->state = 2; if (!r->slen) return o;
     const char *t = g_ostr + r->soff, *end = t + r->slen; u64 first = g_npiece; i64 *v = NULL; u64 nv = 0, cv = 0; int depth = 0, ok = 1;
     while (t < end && ok) {
         if (*t == '[') { depth++; t++; if (depth == 2) nv = 0; }
-        else if (*t == ']') { if (depth == 2) { if (nv < 3 || (!poly_rects(v, nv, g_npiece) && !poly_tris(v, nv))) ok = 0; } depth--; t++; }
+        else if (*t == ']') {
+            if (depth == 2) {
+                if (nv < 3 || (!poly_rects(v, nv, g_npiece) && !poly_tris(v, nv))) ok = 0;
+                if (g_npend == g_cpend) { g_cpend = g_cpend ? g_cpend * 2 : 16; g_pend = xrealloc(g_pend, 8 * g_cpend); }
+                g_pend[g_npend++] = g_npiece;
+            }
+            depth--; t++;
+        }
         else if (*t == ',' || *t == ' ') t++;
         else if (depth == 3) {
             char *e; long long x = strtoll(t, &e, 10); if (e == t || *e != ',') { ok = 0; break; }
@@ -2162,7 +2178,9 @@ static const Out *row_pieces(u64 row) {
 /* the outline of stored shape gi of cell ci (layer index lay): NULL when the shape is its box */
 static inline const Out *shape_out(u32 ci, int lay, u64 gi, const i64 *bx) {
     if (!g_oddbit || !(g_oddbit[gi >> 3] & (1 << (gi & 7)))) return NULL;
-    u64 row = row_of(ci, g_lay[lay].li, bx); return row == NOKEY ? NULL : row_pieces(row);
+    u64 row = row_of(ci, g_lay[lay].li, bx); if (row == NOKEY) return NULL;
+    const Out *o = &g_out[row]; if (o->state != 3) return o;
+    for (u64 h = (gi * 0x9e3779b97f4a7c15ull >> 20) & g_submask;; h = (h + 1) & g_submask) if (g_subtab[2 * h] == gi + 1) return &g_sub[g_subtab[2 * h + 1] - 1];
 }
 
 /* ---- contacts of two children at one relative position, kept for the next time the same pair comes up ---- */
@@ -3179,8 +3197,33 @@ int main(int argc, char **argv) {
                 const ShCell *s = shc((u32)ci, l);
                 for (u64 k = 0; k < s->n; k++) if (row_of(ci, g_lay[l].li, g_db.shbox + 4 * (s->s0 + k)) != NOKEY) g_oddbit[(s->s0 + k) >> 3] |= (u8)(1 << ((s->s0 + k) & 7));
             }
-            free(cellhas);
-            for (u64 k = 0; k < g_norow; k++) row_pieces(k);       /* cut every outline now: the threads only read them */
+            /* cut every outline now (the threads only read them), and give the shapes that share a row an outline each where that can be done */
+            u32 *nsh = xcalloc(g_norow, 4);
+            for (u64 ci = 0; ci < g_db.h->ncell; ci++) if (cellhas[ci]) for (int l = 0; l < g_nlay; l++) {
+                const ShCell *s = shc((u32)ci, l);
+                for (u64 k = 0; k < s->n; k++) { u64 row = row_of(ci, g_lay[l].li, g_db.shbox + 4 * (s->s0 + k)); if (row != NOKEY) nsh[row]++; }
+            }
+            for (u64 k = 0; k < g_norow; k++) {
+                Out *o = (Out *)row_pieces(k);
+                if (nsh[k] > 1 && o->state == 1 && g_npend == nsh[k]) {
+                    g_sub = xrealloc(g_sub, sizeof(Out) * (g_nsub + nsh[k])); u64 from = o->p0;
+                    for (u64 j = 0; j < nsh[k]; j++) { Out *x = &g_sub[g_nsub + j]; x->state = 1; x->p0 = from; x->np = (u32)(g_pend[j] - from); from = g_pend[j]; }
+                    o->state = 3; o->p0 = g_nsub; g_nsub += nsh[k];
+                }
+            }
+            if (g_nsub) {
+                u64 cap = 16; while (cap < g_nsub * 2) cap *= 2;
+                g_subtab = xcalloc(cap, 16); g_submask = cap - 1; memset(nsh, 0, 4 * g_norow);
+                for (u64 ci = 0; ci < g_db.h->ncell; ci++) if (cellhas[ci]) for (int l = 0; l < g_nlay; l++) {
+                    const ShCell *s = shc((u32)ci, l);
+                    for (u64 k = 0; k < s->n; k++) {
+                        u64 gi = s->s0 + k, row = row_of(ci, g_lay[l].li, g_db.shbox + 4 * gi); if (row == NOKEY || g_out[row].state != 3) continue;
+                        u64 h = (gi * 0x9e3779b97f4a7c15ull >> 20) & g_submask; while (g_subtab[2 * h]) h = (h + 1) & g_submask;
+                        g_subtab[2 * h] = gi + 1; g_subtab[2 * h + 1] = g_out[row].p0 + nsh[row]++ + 1;
+                    }
+                }
+            }
+            free(nsh); free(cellhas);
         }
     }
 
