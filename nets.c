@@ -2062,7 +2062,7 @@ static u8 *g_oddbit;                                    /* per stored shape: it 
 /* Several shapes of one cell with the same layer and box have one row, with the polygons of all of them. When the row has exactly one polygon
    per shape, every shape gets its own (which of them gets which does not matter: nothing else tells them apart); the row is then 'split':
    state 3, p0 = first of its outlines in g_sub, and g_subtab says which one a stored shape has. Otherwise one of the shapes is a path with
-   bends, cut into rectangles: a right-angled shape that reaches all four sides of the box overlaps every other shape that does, so the
+   bends, cut into rectangles: a right-angled shape that reaches all four sides of the box overlaps every other shape that does [box_cross], so the
    shapes of the row are joined anyway and the union is their outline. */
 static Out *g_sub; static u64 g_nsub; static u64 *g_subtab, g_submask;      /* stored shape + 1 -> index in g_sub + 1 (two words per slot) */
 static inline u64 row_hash(u64 cell, u64 li, const i64 *b) { u64 h = cell * 0x9e3779b97f4a7c15ull + li; for (int k = 0; k < 4; k++) h = (h ^ (u64)b[k]) * 0xff51afd7ed558ccdull; return h ^ (h >> 31); }
