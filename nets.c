@@ -3483,8 +3483,12 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
    labels that come first by their point in the cell, so every placement of the cell gives the same two. Then
    the blocks the labels are in (at most OWN_BLOCKS, "(top)" = above the blocks), then the names (at most OWN_NAMES).
    Blocks are the placements of the first cell, from the top down, below which the labels are in more than one placement (a top
-   cell that only wraps one cell is passed through): "blocklevel" says which cell that is.
+   cell that only wraps one cell is passed through): "blocklevel" says which cell that is, and a "block" record for each of its
+   placements gives the box of that block's shapes in top coordinates.
    The same cell with the same two points and names in many placements is one thing to mend. */
+#ifndef BLOCK_BOXES
+#define BLOCK_BOXES 4000
+#endif
 static u32 g_bdepth;       /* the level of the blocks: 0 = the placements of the top cell */
 #ifndef OWN_BLOCKS
 #define OWN_BLOCKS 6
@@ -3878,6 +3882,23 @@ int main(int argc, char **argv) {
             bcell = g_db.pl[g_path[lb[first].path + 2 * g_bdepth]].child; g_bdepth++;
         }
         fprintf(g_rep, "blocklevel\t%u\t%s\n", g_bdepth, g_db.str + g_db.cell[bcell].name);
+        /* where every block is: the box of its shapes on the given layers, in top coordinates (at most BLOCK_BOXES of them) */
+        u64 way[65][2], nb = 0; for (u64 k = 0; k < nlb; k++) if (lb[k].depth >= g_bdepth && g_bdepth) { for (u32 d = 0; d < g_bdepth; d++) { way[d][0] = g_path[lb[k].path + 2 * d]; way[d][1] = g_path[lb[k].path + 2 * d + 1]; } break; }
+        const CellRec *bc = &g_db.cell[bcell];
+        for (u64 k = 0; k < bc->np && nb < (u64)BLOCK_BOXES; k++) {
+            const Place *p = &g_db.pl[bc->p0 + k]; if (p->child == NOCELL || !g_anyhas[p->child]) continue;
+            u64 nx = 1, ny = 1; if (p->rep) { nx = g_db.rep[p->rep - 1].nx; ny = g_db.rep[p->rep - 1].ny; }
+            for (u64 e = 0; e < nx * ny && nb < (u64)BLOCK_BOXES; e++, nb++) {
+                i64 b[4], o[4]; memcpy(b, g_any + 4 * (u64)p->child, 32);
+                for (u32 d = g_bdepth + 1; d-- > 0;) {
+                    u64 pi = d == g_bdepth ? bc->p0 + k : way[d][0], ei = d == g_bdepth ? e : way[d][1]; const Place *q = &g_db.pl[pi]; i128 x = q->x, y = q->y;
+                    if (q->rep) { const RepRec *r = &g_db.rep[q->rep - 1]; x += (i128)(ei % r->nx) * r->ax + (i128)(ei / r->nx) * r->bx; y += (i128)(ei % r->nx) * r->ay + (i128)(ei / r->nx) * r->by; }
+                    box_fwd(b, (i64)x, (i64)y, q->ori, o); memcpy(b, o, sizeof b);
+                }
+                fputs("block\t", g_rep); own_inst(g_rep, bc->p0 + k, e);
+                fprintf(g_rep, " (%s)\t%lld\t%lld\t%lld\t%lld\n", g_db.str + g_db.cell[p->child].name, (long long)b[0], (long long)b[1], (long long)b[2], (long long)b[3]);
+            }
+        }
     }
     double t_collect = now() - tc0;
     NetRes *res = NULL;
