@@ -2997,7 +2997,7 @@ static void label_task(void *vl, u64 chunk, int tid) {
 static u64 g_follow_max = FOLLOW_MAX;      /* --follow-max N: follow a larger net all the same (slow and large: about 100 bytes and a few microseconds per shape) */
 typedef struct { u64 id; int lay; u32 np; i64 b[4]; u64 p0, par; } FShape;  /* a shape of the net, in top coordinates; np pieces at p0 (0 = the box is the shape); par = the shape it was reached from (NOKEY: the first of its group) */
 typedef struct { u64 *key; u32 *grp; u64 cap, n; FShape *q; u64 nq, cq; i64 *pc; u64 npc, cpc; i64 bb[MAXSHL][4]; u8 hasbb[MAXSHL]; u64 *gs; u64 ng, cg; } Follow;      /* gs: per group reached: first shape, end, 1 = not all of it was fetched, its number */
-typedef struct { const char *name; u64 groups, nfloat, nlabel; const char **other; u64 nother, cother; char *gap; u64 ngap, cgap; } NetRes;
+typedef struct { const char *name; u64 groups, nfloat, nlabel; const char **other; u64 nother, cother; char *gap; u64 ngap, cgap; char *rep; u64 nrep, crep; } NetRes;
 static u32 fset_get(const Follow *f, u64 id) {      /* 0 = not reached, else group + 1 */
     if (!f->cap) return 0;
     for (u64 h = mix64(id) & (f->cap - 1);; h = (h + 1) & (f->cap - 1)) { if (!f->key[h]) return 0; if (f->key[h] == id + 1) return f->grp[h]; }
@@ -3112,11 +3112,58 @@ static u32 gap_group(const GapCtx *c, u64 id) {       /* 0 = not of this net, el
     u64 r = canon(c->top, id), lo = 0, hi = c->nroot; while (lo < hi) { u64 mid = (lo + hi) / 2; if (c->roots[mid] < r) lo = mid + 1; else hi = mid; }
     return lo < c->nroot && c->roots[lo] == r ? (u32)lo + 1 : 0;
 }
+static void buf_add(char **b, u64 *nb, u64 *cb, const char *t, int n) {
+    if (*nb + (u64)n + 1 > *cb) { *cb = (*nb + (u64)n + 1) * 2; *b = xrealloc(*b, *cb); }
+    memcpy(*b + *nb, t, (size_t)n); *nb += (u64)n; (*b)[*nb] = 0;
+}
 static void res_printf(NetRes *r, const char *fmt, ...) {
-    char tmp[512]; va_list ap; va_start(ap, fmt); int n = vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
-    if (n < 0) return; if (n >= (int)sizeof tmp) n = (int)sizeof tmp - 1;
-    if (r->ngap + (u64)n + 1 > r->cgap) { r->cgap = (r->ngap + (u64)n + 1) * 2; r->gap = xrealloc(r->gap, r->cgap); }
-    memcpy(r->gap + r->ngap, tmp, (size_t)n + 1); r->ngap += (u64)n;
+    char tmp[512], *big = NULL; va_list ap; va_start(ap, fmt); int n = vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof tmp) { big = xmalloc((size_t)n + 1); va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap); }      /* a long name: the line is kept whole */
+    buf_add(&r->gap, &r->ngap, &r->cgap, big ? big : tmp, n); free(big);
+}
+/* ---- --report FILE: the findings once more for a program to read (nets.py draws them) ----
+   One record per line, fields separated by tabs, the kind of record first. The records of a finding follow each other in the order
+   of the printed report. A "view" is a window around a place with the shapes found in it (of a shape cut into pieces, the pieces that reach into it): r = a rectangle, p = a piece with four
+   corners (a slanted shape is cut into such pieces; a triangle repeats a corner); each carries the number of its layer (the order of
+   the "layer" records) and the group of the net it belongs to (0 = not of this net). The shapes of the net come first; at most
+   VIEW_MAX shapes are written per view ("viewend" says how many of how many) and at most VIEW_TOTAL views per run ("noview" after). */
+#ifndef VIEW_MAX
+#define VIEW_MAX 3000
+#endif
+#ifndef VIEW_TOTAL
+#define VIEW_TOTAL 400
+#endif
+static FILE *g_rep; static u64 g_nview;
+static void piece_box(const i64 *q, i64 *o);
+static void rep_printf(NetRes *r, const char *fmt, ...) {
+    if (!g_rep) return;
+    char tmp[512], *big = NULL; va_list ap; va_start(ap, fmt); int n = vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof tmp) { big = xmalloc((size_t)n + 1); va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap); }
+    buf_add(&r->rep, &r->nrep, &r->crep, big ? big : tmp, n); free(big);
+}
+static void rep_piece(NetRes *r, const char *kind, int lay, u32 g, const i64 *q) {
+    rep_printf(r, "%s\t%d\t%u\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n", kind, lay, g, (long long)q[0], (long long)q[1], (long long)q[2], (long long)q[3], (long long)q[4], (long long)q[5], (long long)q[6], (long long)q[7]);
+}
+static void rep_view(const GapCtx *c, Th *th, NetRes *r, const i64 *win) {
+    if (!g_rep) return;
+    if (g_nview >= (u64)VIEW_TOTAL) { rep_printf(r, "noview\t%d\n", VIEW_TOTAL); return; }
+    g_nview++; u64 total = 0, shown = 0;
+    rep_printf(r, "view\t%lld\t%lld\t%lld\t%lld\n", (long long)win[0], (long long)win[1], (long long)win[2], (long long)win[3]);
+    for (int pass = 0; pass < 2; pass++) for (int l = 0; l < g_nlay; l++) {       /* the shapes of the net first: the picture is about them */
+        Walk w; memset(&w, 0, sizeof w); w.th = th; w.lay = l; w.mode = 0; w.out = &th->la; th->la.n = 0; th->la.npc = 0; walk_cell(&w, c->top, win);
+        for (u64 z = 0; z < th->la.n; z++) {
+            const Leaf *lf = &th->la.v[z]; u32 g = gap_group(c, lf->id); if ((g != 0) != (pass == 0)) continue;
+            total++; if (shown >= (u64)VIEW_MAX) continue; shown++;
+            if (!lf->np) rep_printf(r, "r\t%d\t%u\t%lld\t%lld\t%lld\t%lld\n", l, g, (long long)lf->b[0], (long long)lf->b[1], (long long)lf->b[2], (long long)lf->b[3]);
+            else for (u32 j = 0; j < lf->np; j++) { i64 pb[4]; piece_box(th->la.pc + 8 * (lf->p0 + j), pb); if (pb[0] <= win[2] && pb[2] >= win[0] && pb[1] <= win[3] && pb[3] >= win[1]) rep_piece(r, "p", l, g, th->la.pc + 8 * (lf->p0 + j)); }
+        }
+    }
+    rep_printf(r, "viewend\t%llu\t%llu\n", (unsigned long long)shown, (unsigned long long)total);
+}
+static void win_around(i64 *w, const i64 *a, const i64 *b, i64 pad) {
+    w[0] = (a[0] < b[0] ? a[0] : b[0]) - pad; w[1] = (a[1] < b[1] ? a[1] : b[1]) - pad; w[2] = (a[0] > b[0] ? a[0] : b[0]) + pad; w[3] = (a[1] > b[1] ? a[1] : b[1]) + pad;
 }
 static void piece_box(const i64 *q, i64 *o) {
     o[0] = o[2] = q[0]; o[1] = o[3] = q[1];
@@ -3225,15 +3272,17 @@ static void gap_report(const GapCtx *c, Th *th, NetRes *r) {
         if (all && k == largest) continue;            /* every group is known in full: the largest one is what the others are measured against */
         done++;
         const FShape *s0 = &f->q[gr[0]]; u64 ns = gr[1] - gr[0];
-        if (part) res_printf(r, "  a group of more than %llu shapes", (unsigned long long)GAP_MAX); else res_printf(r, "  a group of %llu shape%s", (unsigned long long)ns, ns == 1 ? "" : "s");
-        res_printf(r, ", one of them on %s at (%lld, %lld): nearest metal of the other groups of %s, from the top layer down\n", g_lay[s0->lay].name,
+        if (part) res_printf(r, "  group of more than %llu shapes", (unsigned long long)GAP_MAX); else res_printf(r, "  group of %llu shape%s", (unsigned long long)ns, ns == 1 ? "" : "s");
+        res_printf(r, " (one on %s at (%lld, %lld)); nearest other group of %s on each layer, top layer first:\n", g_lay[s0->lay].name,
                    (long long)(s0->b[0] + (s0->b[2] - s0->b[0]) / 2), (long long)(s0->b[1] + (s0->b[3] - s0->b[1]) / 2), r->name);
+        rep_printf(r, "group\t%s\t%llu\t%s\t%lld\t%lld\t%u\n", part ? "more" : "all", (unsigned long long)(part ? (u64)GAP_MAX : ns), g_lay[s0->lay].name,
+                   (long long)(s0->b[0] + (s0->b[2] - s0->b[0]) / 2), (long long)(s0->b[1] + (s0->b[3] - s0->b[1]) / 2), g);
         int lines = 0;
         for (int i = 0; i < nord; i++) {
             int m = ord[i]; u64 nsrc = 0; const i64 *pc = f->pc;
             if (part) {       /* the shapes of this group on m, out of the shapes of the net on the whole layer */
                 u64 nl = g_flat[(u64)c->top * g_nlay + m];
-                if (nl > (u64)GAP_LAYER_MAX) { lines++; res_printf(r, "    %s: not searched (%llu shapes on this layer; a group this large is searched on layers of at most %llu)\n", g_lay[m].name, (unsigned long long)nl, (unsigned long long)GAP_LAYER_MAX); continue; }
+                if (nl > (u64)GAP_LAYER_MAX) { lines++; res_printf(r, "    %s: not searched (%llu shapes on this layer; a group this large is searched on layers of at most %llu)\n", g_lay[m].name, (unsigned long long)nl, (unsigned long long)GAP_LAYER_MAX); rep_printf(r, "skip\t%s\tlayer\t%llu\n", g_lay[m].name, (unsigned long long)nl); continue; }
                 if (!layhas[m]) { gap_fetch_layer(c, th, m, &lay[m]); layhas[m] = 1; }
                 if (lay[m].nq > csrc) { csrc = lay[m].nq * 2; src = xrealloc(src, sizeof(FShape) * csrc); }
                 for (u64 h = 0; h < lay[m].nq; h++) if (fset_get(&lay[m], lay[m].q[h].id) == g) src[nsrc++] = lay[m].q[h];
@@ -3243,21 +3292,35 @@ static void gap_report(const GapCtx *c, Th *th, NetRes *r) {
                 for (u64 h = gr[0]; h < gr[1]; h++) if (f->q[h].lay == m) src[nsrc++] = f->q[h];
             }
             if (!nsrc) continue;
-            if (nsrc > (u64)GAP_SRC_MAX) { lines++; res_printf(r, "    %s: not searched (%llu shapes of the group on this layer, more than %llu)\n", g_lay[m].name, (unsigned long long)nsrc, (unsigned long long)GAP_SRC_MAX); continue; }
-            Near nr; i64 reach; gap_layer(c, th, src, nsrc, pc, g, m, &nr, &reach); lines++;
-            if (nr.found && !nr.d[0] && !nr.d[1]) res_printf(r, nr.boxed ? "    %s: the boxes of slanted pieces of this and another group meet (the metal itself may be apart), at (%lld, %lld)\n" : "    %s: touches another group in one point only, at (%lld, %lld)\n", g_lay[m].name, (long long)nr.pa[0], (long long)nr.pa[1]);
-            else if (nr.found) res_printf(r, "    %s: %lld across and %lld up from another group, between (%lld, %lld) and (%lld, %lld)%s\n", g_lay[m].name, (long long)nr.d[0], (long long)nr.d[1], (long long)nr.pa[0], (long long)nr.pa[1], (long long)nr.pb[0], (long long)nr.pb[1], nr.boxed ? " (a slanted piece measured by its box)" : "");
-            else res_printf(r, "    %s: no other group within %lld\n", g_lay[m].name, (long long)reach);
+            if (nsrc > (u64)GAP_SRC_MAX) { lines++; res_printf(r, "    %s: not searched (%llu shapes of the group on this layer, more than %llu)\n", g_lay[m].name, (unsigned long long)nsrc, (unsigned long long)GAP_SRC_MAX); rep_printf(r, "skip\t%s\tgroup\t%llu\n", g_lay[m].name, (unsigned long long)nsrc); continue; }
+            Near nr; memset(&nr, 0, sizeof nr); i64 reach, wire = 1, win[4]; gap_layer(c, th, src, nsrc, pc, g, m, &nr, &reach); lines++;
+            for (u64 h = 0; h < nsrc; h++) { i64 w = src[h].b[2] - src[h].b[0] < src[h].b[3] - src[h].b[1] ? src[h].b[2] - src[h].b[0] : src[h].b[3] - src[h].b[1]; if (w > wire) wire = w; }
+            if (nr.found && !nr.d[0] && !nr.d[1]) {
+                res_printf(r, nr.boxed ? "    %s: the boxes of slanted pieces of this and another group meet (the metal itself may be apart), at (%lld, %lld)\n" : "    %s: touches another group in one point only, at (%lld, %lld)\n", g_lay[m].name, (long long)nr.pa[0], (long long)nr.pa[1]);
+                rep_printf(r, "touch\t%s\t%lld\t%lld\t%d\n", g_lay[m].name, (long long)nr.pa[0], (long long)nr.pa[1], nr.boxed); win_around(win, nr.pa, nr.pa, wire + wire / 2 + 1); rep_view(c, th, r, win);
+            } else if (nr.found) {
+                res_printf(r, "    %s: gap of ", g_lay[m].name);
+                if (nr.d[0]) res_printf(r, "%lld across", (long long)nr.d[0]);
+                if (nr.d[0] && nr.d[1]) res_printf(r, " and ");
+                if (nr.d[1]) res_printf(r, "%lld up", (long long)nr.d[1]);
+                res_printf(r, ", between (%lld, %lld) and (%lld, %lld)%s\n", (long long)nr.pa[0], (long long)nr.pa[1], (long long)nr.pb[0], (long long)nr.pb[1], nr.boxed ? " (a slanted piece measured by its box)" : "");
+                rep_printf(r, "gap\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%d\n", g_lay[m].name, (long long)nr.d[0], (long long)nr.d[1], (long long)nr.pa[0], (long long)nr.pa[1], (long long)nr.pb[0], (long long)nr.pb[1], nr.boxed);
+                win_around(win, nr.pa, nr.pb, (near_far(nr.d) / 2 > wire ? near_far(nr.d) / 2 : wire) + 1); rep_view(c, th, r, win);
+            } else { res_printf(r, "    %s: no other group within %lld\n", g_lay[m].name, (long long)reach); rep_printf(r, "nogap\t%s\t%lld\n", g_lay[m].name, (long long)reach); }
             for (int up = 0; up < 2; up++) for (int v = 0; v < g_nlay; v++) {       /* first the metal above, then the metal below */
                 if (!g_lay[v].isvia || (up ? g_lay[v].lo : g_lay[v].hi) != m) continue;
                 int other = up ? g_lay[v].hi : g_lay[v].lo; u64 cnt; i64 at[2]; gap_via(c, th, src, nsrc, pc, g, other, &cnt, at);
-                if (cnt) { lines++; res_printf(r, "    %s %s %s of another group with no %s between: %llu place%s, for example at (%lld, %lld)\n", g_lay[m].name, up ? "under" : "over", g_lay[other].name, g_lay[v].name, (unsigned long long)cnt, cnt == 1 ? "" : "s", (long long)at[0], (long long)at[1]); }
+                if (cnt) {
+                    lines++; res_printf(r, "    %s %s %s of another group, no %s between: %llu place%s, first at (%lld, %lld)\n", g_lay[m].name, up ? "under" : "over", g_lay[other].name, g_lay[v].name, (unsigned long long)cnt, cnt == 1 ? "" : "s", (long long)at[0], (long long)at[1]);
+                    rep_printf(r, "novia\t%s\t%s\t%s\t%s\t%llu\t%lld\t%lld\n", g_lay[m].name, up ? "under" : "over", g_lay[other].name, g_lay[v].name, (unsigned long long)cnt, (long long)at[0], (long long)at[1]);
+                    win_around(win, at, at, wire + wire / 2 + 1); rep_view(c, th, r, win);
+                }
             }
         }
         if (!lines) res_printf(r, "    (nothing to report)\n");
     }
     u64 left = r->groups - (all ? 1 : 0) - done;
-    if (left) res_printf(r, "  %llu more group%s of %s not searched from (at most %d are)\n", (unsigned long long)left, left == 1 ? "" : "s", r->name, GAP_GROUPS);
+    if (left) { res_printf(r, "  %llu more group%s of %s not searched from (at most %d are)\n", (unsigned long long)left, left == 1 ? "" : "s", r->name, GAP_GROUPS); rep_printf(r, "moregroups\t%llu\n", (unsigned long long)left); }
     for (int m = 0; m < MAXSHL; m++) { free(lay[m].key); free(lay[m].grp); free(lay[m].q); free(lay[m].pc); }
     free(lay); free(layhas); free(src);
 }
@@ -3276,7 +3339,7 @@ static void gap_report(const GapCtx *c, Th *th, NetRes *r) {
 #define SHORT_NAMES 8
 #endif
 typedef struct { const char *name; u64 qi; u64 lab; } OLab;      /* a label of another name on shape q[qi] of the net */
-static void short_trace(Follow *f, const Label *lb, NetRes *r, const u64 *aqi, const u64 *alab, u64 na, const OLab *ol, u64 nol) {
+static void short_trace(Follow *f, Th *th, u32 top, const Label *lb, NetRes *r, const u64 *aqi, const u64 *alab, u64 na, const OLab *ol, u64 nol) {
     u8 *ina = xcalloc(f->nq ? f->nq : 1, 1); u32 *cnt = xcalloc(f->nq ? f->nq : 1, 4); u64 *mine = xmalloc(8 * (nol ? nol : 1)), *chain = NULL, cchain = 0;
     for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) {
         const char *o = r->other[z]; u64 first = NOKEY;
@@ -3294,6 +3357,23 @@ static void short_trace(Follow *f, const Label *lb, NetRes *r, const u64 *aqi, c
         res_printf(r, "  short with %s:", o);
         if (la) res_printf(r, " %s is labelled on %s at (%lld, %lld),", r->name, g_lay[la->metal].name, (long long)la->x, (long long)la->y);
         res_printf(r, " %s on %s at (%lld, %lld); the join is on this chain of %llu shape%s, %s side first\n", o, g_lay[lo->metal].name, (long long)lo->x, (long long)lo->y, (unsigned long long)n, n == 1 ? "" : "s", r->name);
+        if (g_rep) {
+            if (la) rep_printf(r, "shortwith\t%s\t%s\t%lld\t%lld\t%s\t%lld\t%lld\t%llu\n", o, g_lay[la->metal].name, (long long)la->x, (long long)la->y, g_lay[lo->metal].name, (long long)lo->x, (long long)lo->y, (unsigned long long)n);
+            else rep_printf(r, "shortwith\t%s\t-\t0\t0\t%s\t%lld\t%lld\t%llu\n", o, g_lay[lo->metal].name, (long long)lo->x, (long long)lo->y, (unsigned long long)n);
+            i64 win[4] = {0, 0, 0, 0}; u64 put = 0;
+            for (u64 k = n; k-- > 0; put++) {
+                const FShape *q = &f->q[chain[k]];
+                if (put == 0) memcpy(win, q->b, 32); else { if (q->b[0] < win[0]) win[0] = q->b[0]; if (q->b[1] < win[1]) win[1] = q->b[1]; if (q->b[2] > win[2]) win[2] = q->b[2]; if (q->b[3] > win[3]) win[3] = q->b[3]; }
+                if (put >= 500) continue;
+                rep_printf(r, "chain\t%d\t%lld\t%lld\t%lld\t%lld\n", q->lay, (long long)q->b[0], (long long)q->b[1], (long long)q->b[2], (long long)q->b[3]);
+                for (u32 j = 0; j < q->np; j++) rep_piece(r, "cp", q->lay, 0, f->pc + 8 * (q->p0 + j));
+            }
+            if (n > 500) rep_printf(r, "chainmore\t%llu\n", (unsigned long long)(n - 500));
+            for (int e = 0; e < 2; e++) { const Label *l = e ? lo : la; if (!l) continue; if (l->x < win[0]) win[0] = l->x; if (l->x > win[2]) win[2] = l->x; if (l->y < win[1]) win[1] = l->y; if (l->y > win[3]) win[3] = l->y; }
+            i64 side = win[2] - win[0] > win[3] - win[1] ? win[2] - win[0] : win[3] - win[1], pad = side / 10 + 1;
+            win[0] -= pad; win[1] -= pad; win[2] += pad; win[3] += pad;
+            GapCtx vc = {0, f, NULL, 0, top}; rep_view(&vc, th, r, win);
+        }
         for (u64 k = n; k-- > 0;) {
             u64 pos = n - 1 - k;
             if (n > (u64)SHORT_LIST && pos == (u64)SHORT_LIST / 2) { res_printf(r, "    ... %llu more ...\n", (unsigned long long)(n - (u64)SHORT_LIST)); k = (u64)SHORT_LIST / 2; continue; }
@@ -3317,6 +3397,7 @@ static int follow_net(Label *lb, u64 nlb, u32 top, NetRes *r, u64 *nshape) {
     for (u64 k = 0; k < nlb && ok; k++) {
         if (strcmp(lb[k].name, r->name)) continue;
         r->nlabel++; u64 id = point_id(th, top, lb[k].metal, lb[k].x, lb[k].y);
+        if (r->nlabel <= 200) rep_printf(r, "label\t%s\t%s\t%lld\t%lld\t%d\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y, id != NOKEY);
         if (id == NOKEY) { r->nfloat++; continue; }
         if (na == ca) { ca = ca ? ca * 2 : 16; aid = xrealloc(aid, 8 * ca); alab = xrealloc(alab, 8 * ca); } aid[na] = id; alab[na++] = k;
         if (fset_get(&f, id)) continue;
@@ -3346,7 +3427,7 @@ static int follow_net(Label *lb, u64 nlb, u32 top, NetRes *r, u64 *nshape) {
         qsort(t, f.nq, sizeof(IdQ), cmp_idq);
         for (u64 k = 0; k < na; k++) aid[k] = idq_find(t, f.nq, aid[k]);
         for (u64 k = 0; k < nol; k++) ol[k].qi = idq_find(t, f.nq, oid[k]);
-        free(t); short_trace(&f, lb, r, aid, alab, na, ol, nol);
+        free(t); short_trace(&f, th, top, lb, r, aid, alab, na, ol, nol);
     }
     if (ok && r->groups > 1) { GapCtx c = {0, &f, NULL, 0, top}; gap_report(&c, th, r); }
     *nshape += f.nq; free(f.key); free(f.grp); free(f.q); free(f.pc); free(f.gs); free(aid); free(alab); free(ol); free(oid);
@@ -3358,7 +3439,8 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
     u64 *roots = NULL, nr = 0, cr = 0;
     for (u64 k = 0; k < nlb; k++) {
         if (strcmp(lb[k].name, r->name)) continue;
-        r->nlabel++; if (!lb[k].hit) { r->nfloat++; continue; }
+        r->nlabel++; if (r->nlabel <= 200) rep_printf(r, "label\t%s\t%s\t%lld\t%lld\t%d\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y, lb[k].hit);
+        if (!lb[k].hit) { r->nfloat++; continue; }
         if (nr == cr) { cr = cr ? cr * 2 : 16; roots = xrealloc(roots, 8 * cr); } roots[nr++] = lb[k].root;
     }
     u64 m = 0; qsort(roots, nr, 8, cmp_u64); for (u64 k = 0; k < nr; k++) if (!m || roots[k] != roots[m - 1]) roots[m++] = roots[k];
@@ -3383,7 +3465,35 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
         free(seen); free(f.key); free(f.grp); free(f.q); free(f.pc); free(f.gs);
     }
     free(roots); res_tidy(r);
-    for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) res_printf(r, "  short with %s: the way is not traced (the whole layout was worked out because a net asked for is too large to follow; --follow-max N follows it all the same)\n", r->other[z]);
+    for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) { res_printf(r, "  short with %s: the way is not traced (the whole layout was worked out because a net asked for is too large to follow; --follow-max N follows it all the same)\n", r->other[z]); rep_printf(r, "shortwith\t%s\t-\t0\t0\t-\t0\t0\t0\n", r->other[z]); }
+}
+/* the first line of every report: the answer, then what the numbers in it are measured in */
+static void verdict(u64 ns, u64 no, u64 nf) {
+    printf("%s: %llu short, %llu open, %llu floating label\n", (ns || no) ? "FAIL" : "PASS", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
+    printf("coordinates and distances are in layout units, %g to 1 um\n", g_db.h->unit);
+}
+static void rep_done(u64 ns, u64 no, u64 nf) {
+    if (!g_rep) return;
+    fprintf(g_rep, "summary\t%llu\t%llu\t%llu\n", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
+    if (fclose(g_rep)) die("the report file could not be written: %s", strerror(errno));
+    g_rep = NULL;
+}
+/* the usual report is printed while it is worked out, but its first line is the answer: what is printed is kept in a file of its own
+   until the answer is known */
+static int g_hold_fd = -1; static FILE *g_hold;
+static void out_hold(void) {
+    fflush(stdout); g_hold = tmpfile(); if (!g_hold) return;
+    g_hold_fd = dup(1); if (g_hold_fd < 0 || dup2(fileno(g_hold), 1) < 0) { if (g_hold_fd >= 0) close(g_hold_fd); g_hold_fd = -1; fclose(g_hold); g_hold = NULL; }
+}
+static void out_release(u64 ns, u64 no, u64 nf) {
+    fflush(stdout);
+    if (g_hold) { dup2(g_hold_fd, 1); close(g_hold_fd); }
+    verdict(ns, no, nf);
+    if (g_hold) {
+        fflush(stdout); char buf[1 << 16]; ssize_t n; int fd = fileno(g_hold);
+        if (lseek(fd, 0, SEEK_SET) == 0) while ((n = read(fd, buf, sizeof buf)) > 0) { ssize_t o = 0; while (o < n) { ssize_t w = write(1, buf + o, (size_t)(n - o)); if (w <= 0) die("the report could not be written: %s", strerror(errno)); o += w; } }
+        fclose(g_hold); g_hold = NULL;
+    }
 }
 static void remarks(u64 nlb) {
     u64 n_box = 0; for (int k = 0; k < g_jobs; k++) n_box += g_th[k].boxonly;
@@ -3393,9 +3503,17 @@ static void remarks(u64 nlb) {
     if (n_box) printf("! %llu times an outline that could not be cut (it crosses or touches itself, or has too many corners) was taken as its box: contacts found through it may be false\n", (unsigned long long)n_box);
 }
 static int nets_report(NetRes *res, int nnet, u64 nlb) {
-    u64 ns = 0, no = 0, nf = 0; remarks(nlb);
+    u64 ns = 0, no = 0, nf = 0;
+    for (int k = 0; k < nnet; k++) { ns += res[k].nother > 0; no += res[k].groups > 1; nf += res[k].nfloat; }
+    verdict(ns, no, nf); remarks(nlb);
     for (int k = 0; k < nnet; k++) {
-        NetRes *r = &res[k]; ns += r->nother > 0; no += r->groups > 1; nf += r->nfloat;
+        NetRes *r = &res[k];
+        if (g_rep) {
+            fprintf(g_rep, "net\t%s\t%llu\t%llu\t%llu\t", r->name, (unsigned long long)r->nlabel, (unsigned long long)r->groups, (unsigned long long)r->nfloat);
+fprintf(g_rep, "%llu", (unsigned long long)r->nother);
+            for (u64 z = 0; z < r->nother; z++) fprintf(g_rep, "\t%s", r->other[z]);
+            fprintf(g_rep, "\n"); if (r->rep) fputs(r->rep, g_rep);
+        }
         printf("net %s: %llu label%s on %llu group%s", r->name, (unsigned long long)r->nlabel, r->nlabel == 1 ? "" : "s", (unsigned long long)r->groups, r->groups == 1 ? "" : "s");
         if (r->groups > 1) printf(", OPEN");
         if (r->nother) { printf(", SHORT with "); for (u64 z = 0; z < r->nother && z < 8; z++) printf("%s%s", z ? "+" : "", r->other[z]); if (r->nother > 8) printf(" and %llu more", (unsigned long long)(r->nother - 8)); }
@@ -3404,6 +3522,7 @@ static int nets_report(NetRes *res, int nnet, u64 nlb) {
         printf("\n"); if (r->gap) fputs(r->gap, stdout);
     }
     printf("found: %llu short, %llu open, %llu floating label\n", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
+    rep_done(ns, no, nf);
     return (ns || no) ? 1 : 0;
 }
 static int cmp_lab_root(const void *a, const void *b) {
@@ -3467,7 +3586,7 @@ static int list_texts(const char *in) {
 }
 
 int main(int argc, char **argv) {
-    const char *in = NULL, *labfile = NULL, *metals[MAXSHL], *vias[MAXSHL], *labs[MAXSHL], *asked[64]; int nmetal = 0, nvia = 0, nlabarg = 0, nnet = 0, brief = 0, jobs = 0, texts = 0; long labscale = 1;
+    const char *in = NULL, *labfile = NULL, *metals[MAXSHL], *vias[MAXSHL], *labs[MAXSHL], *asked[64], *repfile = NULL; int nmetal = 0, nvia = 0, nlabarg = 0, nnet = 0, brief = 0, jobs = 0, texts = 0, stats = 0; long labscale = 1; u64 limit = 20;
     for (int k = 1; k < argc; k++) {
         const char *a = argv[k];
         if (!strcmp(a, "--metal") && k + 1 < argc) { if (nmetal == MAXSHL) die("too many --metal"); metals[nmetal++] = argv[++k]; }
@@ -3478,6 +3597,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--labels") && k + 1 < argc) labfile = argv[++k];
         else if (!strcmp(a, "--labels-scale") && k + 1 < argc) { labscale = atol(argv[++k]); if (labscale < 1) die("--labels-scale must be a positive whole number"); }
         else if (!strcmp(a, "--brief")) brief = 1;
+        else if (!strcmp(a, "--stats")) stats = 1;
+        else if (!strcmp(a, "--report") && k + 1 < argc) repfile = argv[++k];
+        else if (!strcmp(a, "--limit") && k + 1 < argc) { char *e; k++; if (!strcmp(argv[k], "all")) limit = ~0ull; else { limit = strtoull(argv[k], &e, 10); if (*e || e == argv[k] || argv[k][0] == '-') die("--limit must be a whole number, 0 or more, or all"); } }
         else if (!strcmp(a, "--follow-max") && k + 1 < argc) { char *e; g_follow_max = strtoull(argv[++k], &e, 10); if (*e || e == argv[k]) die("--follow-max must be a whole number"); }
         else if (!strcmp(a, "--texts")) texts = 1;
         else if (!strcmp(a, "--box")) g_box_mode = 1;
@@ -3486,7 +3608,7 @@ int main(int argc, char **argv) {
         else if (!in) in = a; else die("too many arguments");
     }
     if (in && texts) return list_texts(in);
-    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--brief] [--box] [--jobs N]");
+    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]");
     if (jobs <= 0) { long ncpu = sysconf(_SC_NPROCESSORS_ONLN); jobs = ncpu > 0 ? (int)ncpu : 1; }
     g_jobs = jobs; g_keep_max = PAIR_KEEP_MAX / (u64)jobs; g_th = xcalloc((size_t)jobs, sizeof(Th)); for (int k = 0; k < jobs; k++) { g_th[k].q.db = &g_db; g_th[k].solo = NOCELL; }
     double t0 = now();
@@ -3594,6 +3716,17 @@ int main(int argc, char **argv) {
         if (g_anyhas[ci]) { const i64 *ab = g_any + 4 * (u64)ci; if (ab[0] < -COORD_MAX || ab[1] < -COORD_MAX || ab[2] > COORD_MAX || ab[3] > COORD_MAX) die("coordinates in cell %s are outside the range this program handles (2^61)", g_db.str + g_db.cell[ci].name); }
         g_comp[ci] = comp;      /* without the merges of this cell and below: taken off after the search */
     }
+    if (repfile) {
+        g_rep = fopen(repfile, "w"); if (!g_rep) die("cannot write %s: %s", repfile, strerror(errno));
+        fprintf(g_rep, "nets-report\t1\nunit\t%.17g\ntop\t%s\n", g_db.h->unit, g_db.str + g_db.cell[top].name);
+        for (int l = 0; l < g_nlay; l++) {
+            fprintf(g_rep, "layer\t%d\t%s\t%llu\t%llu\t%s", l, g_lay[l].name, (unsigned long long)g_db.shlay[2 * g_lay[l].li], (unsigned long long)g_db.shlay[2 * g_lay[l].li + 1], g_lay[l].isvia ? "via" : "metal");
+            if (g_lay[l].isvia) fprintf(g_rep, "\t%s\t%s", g_lay[g_lay[l].lo].name, g_lay[g_lay[l].hi].name);
+            fprintf(g_rep, "\n");
+        }
+        if (g_db.h->top != (u64)top) die("the top cell changed");
+        i64 *ab = g_any + 4 * (u64)top; if (g_anyhas[top]) fprintf(g_rep, "extent\t%lld\t%lld\t%lld\t%lld\n", (long long)ab[0], (long long)ab[1], (long long)ab[2], (long long)ab[3]);
+    }
     double tc0 = now();
     /* labels */
     Label *lb = NULL; u64 nlb = 0, clb = 0, nfloat = 0;
@@ -3644,11 +3777,12 @@ int main(int argc, char **argv) {
         for (int k = 0; k < nnet && ok; k++) ok = follow_net(lb, nlb, top, &res[k], &nshape);
         if (ok) {
             int code = nets_report(res, nnet, nlb);
-            fprintf(stderr, "work: %d net%s followed from the labels, %llu shapes reached, %llu searches; time: setup %.2fs, labels %.2fs, following %.2fs\n", nnet, nnet == 1 ? "" : "s", (unsigned long long)nshape, (unsigned long long)g_th[0].walks, tc0 - t0, t_collect, now() - tf);
+            if (stats) fprintf(stderr, "work: %d net%s followed from the labels, %llu shapes reached, %llu searches; time: setup %.2fs, labels %.2fs, following %.2fs\n", nnet, nnet == 1 ? "" : "s", (unsigned long long)nshape, (unsigned long long)g_th[0].walks, tc0 - t0, t_collect, now() - tf);
             return code;
         }
         fprintf(stderr, "a net asked for holds more than %llu shapes: the whole layout is worked out instead (%.2fs spent following)\n", (unsigned long long)FOLLOW_MAX, now() - tf);
-        for (int k = 0; k < nnet; k++) { free(res[k].other); memset(&res[k], 0, sizeof res[k]); res[k].name = asked[k]; }
+        for (int k = 0; k < nnet; k++) { free(res[k].other); free(res[k].gap); free(res[k].rep); memset(&res[k], 0, sizeof res[k]); res[k].name = asked[k]; }
+        g_nview = 0;
     }
     /* cells whose children are all done can be handled at the same time: go up level by level. Small cells of a level are
        shared out among the threads, one thread per cell; a large cell gets all the threads. */
@@ -3676,6 +3810,7 @@ int main(int argc, char **argv) {
     qsort(lb, nlb, sizeof(Label), cmp_lab_root);
     u64 nhit = nlb - nfloat, ng = 0, nshort = 0, nopen = 0;
     double t2 = now();
+    out_hold();
     if (!brief) {
         printf("top cell: %s   shapes: ", g_db.str + g_db.cell[top].name);
         for (int l = 0; l < g_nlay; l++) printf("%s%s %llu", l ? ", " : "", g_lay[l].name, (unsigned long long)flat[(u64)top * g_nlay + l]);
@@ -3687,7 +3822,11 @@ int main(int argc, char **argv) {
         ng++;
         if (names > 1) {
             nshort++;
-            if (!brief) {
+            if (g_rep && nshort <= limit) {
+                fprintf(g_rep, "short"); for (u64 z = i; z < j; z++) if (z == i || strcmp(lb[z].name, lb[z - 1].name)) fprintf(g_rep, "\t%s", lb[z].name);
+                fprintf(g_rep, "\n"); for (u64 z = i; z < j && z < i + 200; z++) fprintf(g_rep, "label\t%s\t%s\t%lld\t%lld\t1\n", lb[z].name, g_lay[lb[z].metal].name, (long long)lb[z].x, (long long)lb[z].y);
+            }
+            if (!brief && nshort <= limit) {
                 printf("SHORT ");
                 for (u64 z = i, f = 1; z < j; z++) if (z == i || strcmp(lb[z].name, lb[z - 1].name)) { printf("%s%s", f ? "" : "+", lb[z].name); f = 0; }
                 printf("\n");
@@ -3701,20 +3840,30 @@ int main(int argc, char **argv) {
         u64 j = i, groups = 0; while (j < nhit && !strcmp(byname[j].name, byname[i].name)) { if (j == i || byname[j].root != byname[j - 1].root) groups++; j++; }
         if (groups > 1) {
             nopen++;
-            if (!brief) {
-                printf("OPEN  %s is on %llu separate groups, for example at", byname[i].name, (unsigned long long)groups);
-                for (u64 z = i, shown = 0; z < j && shown < 4; z++) if (z == i || byname[z].root != byname[z - 1].root) { printf(" (%lld, %lld)", (long long)byname[z].x, (long long)byname[z].y); shown++; }
-                printf("\n");
+            if (g_rep && nopen <= limit) fprintf(g_rep, "open\t%s\t%llu\n", byname[i].name, (unsigned long long)groups);
+            if ((!brief || g_rep) && nopen <= limit) {
+                if (!brief) printf("OPEN  %s: %llu separate groups, labels at", byname[i].name, (unsigned long long)groups);
+                for (u64 z = i, shown = 0; z < j && shown < 4 && !brief; z++) if (z == i || byname[z].root != byname[z - 1].root) { printf(" (%lld, %lld)", (long long)byname[z].x, (long long)byname[z].y); shown++; }
+                if (!brief) printf("\n");
                 if (nopen <= (u64)GAP_NETS) {      /* where its groups come nearest to each other: only the labels of this name are handed over */
                     NetRes rr; memset(&rr, 0, sizeof rr); rr.name = byname[i].name; filter_net(byname + i, j - i, &rr, (u32)g_db.h->top);
-                    if (rr.gap) fputs(rr.gap, stdout); free(rr.gap); free(rr.other);
+                    if (rr.gap && !brief) fputs(rr.gap, stdout); if (rr.rep && g_rep) fputs(rr.rep, g_rep); free(rr.gap); free(rr.rep); free(rr.other);
+                } else if (g_rep) {
+                    for (u64 z = i; z < j && z < i + 200; z++) fprintf(g_rep, "label\t%s\t%s\t%lld\t%lld\t1\n", byname[z].name, g_lay[byname[z].metal].name, (long long)byname[z].x, (long long)byname[z].y);
                 }
             }
         }
         i = j;
     }
-    if (!brief && nopen > (u64)GAP_NETS) printf("(nearest places are given for the first %d open names; for another one: --net NAME)\n", GAP_NETS);
-    if (!brief) for (u64 k = nhit; k < nlb; k++) printf("FLOAT label %s for %s at (%lld, %lld) is not on any %s shape\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y, g_lay[lb[k].metal].name);
+    if (!brief && nopen > (u64)GAP_NETS && limit > (u64)GAP_NETS) printf("(nearest places are given for the first %d open names; for another one: --net NAME)\n", GAP_NETS);
+    for (u64 k = nhit; k < nlb && k - nhit < limit; k++) {
+        if (!brief) printf("FLOAT label %s for %s at (%lld, %lld) is not on any %s shape\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y, g_lay[lb[k].metal].name);
+        if (g_rep) fprintf(g_rep, "float\t%s\t%s\t%lld\t%lld\n", lb[k].name, g_lay[lb[k].metal].name, (long long)lb[k].x, (long long)lb[k].y);
+    }
+    if (nshort > limit || nopen > limit || nfloat > limit) {
+        if (!brief) printf("(not listed: %llu more short, %llu more open, %llu more floating label; --limit all lists every one)\n", (unsigned long long)(nshort > limit ? nshort - limit : 0), (unsigned long long)(nopen > limit ? nopen - limit : 0), (unsigned long long)(nfloat > limit ? nfloat - limit : 0));
+        if (g_rep) fprintf(g_rep, "more\t%llu\t%llu\t%llu\n", (unsigned long long)(nshort > limit ? nshort - limit : 0), (unsigned long long)(nopen > limit ? nopen - limit : 0), (unsigned long long)(nfloat > limit ? nfloat - limit : 0));
+    }
     if (!brief) printf("groups with a label: %llu\n", (unsigned long long)ng);
     if (brief) {
         printf("shapes: ");
@@ -3730,12 +3879,14 @@ int main(int argc, char **argv) {
         for (u64 k = 0; k < nc * (u64)(g_nlay + 1); k++) { LIdx *x = &g_lidx[k]; if (x->off) { u64 nb = (u64)x->gnx * x->gny; mg += 8.0 * (double)(nb + 1) + 4.0 * (double)x->off[nb] + 4.0 * (double)x->nbig; } }
         for (u64 k = 0; k < nc * (u64)g_nlay; k++) { BIdx *x = &g_bidx[k]; if (x->off) { u64 nb = (u64)x->gnx * x->gny; mg += 8.0 * (double)(nb + 1) + 4.0 * (double)x->off[nb] + 4.0 * (double)x->nhuge; } }
         for (int k = 0; k < g_jobs; k++) { Th *th = &g_th[k]; mk += (double)th->keep.cap * sizeof(PKey) + 8.0 * (double)th->keep.cpv; ml += (double)(th->la.cap + th->lb.cap) * sizeof(Leaf) + 64.0 * (double)(th->la.cpc + th->lb.cpc) + 16.0 * (double)th->cfound + (th->con ? 16.0 * CON_FLUSH : 0); }
-        fprintf(stderr, "memory (MB): tables of merges %.0f, placement and large-shape grids %.0f, kept pairs %.0f, lists of the threads %.0f, numbering %.0f, outlines %.0f, the index file itself %.0f\n",
+        if (stats) fprintf(stderr, "memory (MB): tables of merges %.0f, placement and large-shape grids %.0f, kept pairs %.0f, lists of the threads %.0f, numbering %.0f, outlines %.0f, the index file itself %.0f\n",
                 mt / 1e6, mg / 1e6, mk / 1e6, ml / 1e6, mn / 1e6, (64.0 * (double)g_cpiece + (double)g_norow * sizeof(Out) + 8.0 * (double)(g_rowmask + 1)) / 1e6, (double)g_db.n / 1e6);
     }
     for (int k = 0; k < g_jobs; k++) { g_walks += g_th[k].walks; g_pairs += g_th[k].pairs; g_pair_hit += g_th[k].pair_hit; g_exact_tests += g_th[k].tests; g_boxonly += g_th[k].boxonly; }
+    out_release(nshort, nopen, nfloat);
     printf("%s: %llu short, %llu open, %llu floating label\n", brief ? "found" : "summary", (unsigned long long)nshort, (unsigned long long)nopen, (unsigned long long)nfloat);
-    fprintf(stderr, "work: %llu cells, %llu merges kept in the tables, %llu searches, %llu layer pairs searched, %llu element pairs taken from %llu kept kinds; outlines: %llu rows, %llu pieces, %llu tests, %llu uses of a box for an outline that could not be cut; time: connect %.2fs (search with threads %.2fs, small cells (one thread each, side by side) %.2fs, merge %.2fs for %llu contacts), labels %.2fs\n",
+    rep_done(nshort, nopen, nfloat);
+    if (stats) fprintf(stderr, "work: %llu cells, %llu merges kept in the tables, %llu searches, %llu layer pairs searched, %llu element pairs taken from %llu kept kinds; outlines: %llu rows, %llu pieces, %llu tests, %llu uses of a box for an outline that could not be cut; time: connect %.2fs (search with threads %.2fs, small cells (one thread each, side by side) %.2fs, merge %.2fs for %llu contacts), labels %.2fs\n",
             (unsigned long long)no, (unsigned long long)kept, (unsigned long long)g_walks, (unsigned long long)g_pairs, (unsigned long long)g_pair_hit, (unsigned long long)g_pkn,
             (unsigned long long)g_norow, (unsigned long long)g_npiece, (unsigned long long)g_exact_tests, (unsigned long long)g_boxonly, t1 - t0 - t_collect, g_t_search, g_t_small, g_t_merge, (unsigned long long)g_ncon, t2 - t1 + t_collect);
     return (nshort || nopen) ? 1 : 0;
