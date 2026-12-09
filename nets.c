@@ -4,11 +4,17 @@
  *   cc -O2 -DBUILD_TABLE -o table nets.c -lz -lpthread   the program that builds the index: table build LAYOUT OUT.odb --shapes 68/20,69/20,68/44
  *   (one file: the index builder is the first part of it, this program the second)
  *
- *   nets OUT.odb --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1 --label 69/5=M2 [--label-depth N]
- *                [--labels FILE [--labels-scale N]] [--net NAME]... [--brief] [--box] [--jobs N]
+ *   The short way, with nets.py next to this file (it compiles, builds the index, checks and writes a page with pictures):
+ *        python3 nets.py check LAYOUT --out DIR --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1
+ *
+ *   nets OUT.odb --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1 --label 69/5=M2 [--label-depth N|all]
+ *                [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]
+ *        The first line printed is the answer: "PASS: ..." or "FAIL: a short, b open, c floating label"; the second says what
+ *        coordinates are measured in. Exit code 0 = no short and no open, 1 = some, 2 = it could not be worked out.
  *        --label L/T=METAL: the text of layer L, type T names the METAL shape under its point. The text was stored in the index
  *                 by build --shapes; text inside a placed cell counts once for every placement of that cell.
  *                 --label-depth N: only text at most N levels below the top (0 = the top cell alone); all = every level, as without it.
+ *        --labels FILE: more labels, one per line, METAL <tab> x <tab> y <tab> NAME (top coordinates; x and y are multiplied by --labels-scale)
  *        --net NAME: only this net (may be repeated). It is followed outward from its labels, shape by shape, and the rest of the
  *                 layout is not worked out; a net with very many shapes (a supply net) is answered from the whole layout instead.
  *                 Reported: the number of separate groups its labels are on (more than one = open) and the other names found on
@@ -16,17 +22,22 @@
  *                 For an open net the places to look at first are printed, from the top layer down: where a group comes
  *                 nearest to the other groups of the name on each metal, and where it lies over or under them with no via between.
  *                 (The place where metal is missing cannot be read from the layout; these are where it most likely is.)
- *   nets OUT.odb --texts      what text the index holds, per text layer and type: in the top cell, in cells below, examples
  *                 With another name on its metal (a short) the chain of shapes between the two names is printed: the join is on it.
  *        --follow-max N: follow a net of up to N shapes (default 500000) instead of working out the whole layout: needed for the chain
  *                 of a short between large nets (supply nets); about 100 bytes and a few microseconds per shape.
- *        FILE: more labels, one per line, METAL <tab> x <tab> y <tab> NAME (top coordinates; x and y are multiplied by N)
+ *        --limit N|all: list the first N findings of each kind (20); the numbers in the first line are always those of the whole layout
+ *        --report FILE: the findings once more for a program to read, with the shapes around each place and, for the whole layout,
+ *                 whose finding each one is (see "--report FILE" and "whose finding is it" below). nets.py draws a page from it.
+ *        --brief: the numbers only.  --stats: memory and work done, on stderr.  --box: every shape counts as its box.
+ *   nets OUT.odb --texts      what text the index holds, per text layer and type: in the top cell, in cells below, examples.
+ *                 Look at it first to choose --label and --label-depth.
  *
  * Rules (the same as check.c --exact; with --box every shape counts as its box, like check.c without --exact):
  *   same metal layer : two shapes are connected when they overlap or share a piece of edge (longer than a point).
  *   via              : connected to the metal below and above when it overlaps each of them with area.
  *   label            : belongs to the shape of its metal layer that contains the point (edges included).
- *   short = one group carries two or more different names; open = one name sits on two or more groups.
+ *   short = one group carries two or more different names; open = one name sits on two or more groups;
+ *   floating label = a text that lies on no shape of its metal (it names nothing: usually the wrong metal or text layer).
  *
  * How (the name in brackets is the fact each step rests on):
  *   Every shape instance has a number inside each cell above it, worked out by arithmetic and never stored:
@@ -3339,6 +3350,9 @@ static void gap_report(const GapCtx *c, Th *th, NetRes *r) {
 #ifndef SHORT_LIST
 #define SHORT_LIST 12
 #endif
+#ifndef SHORT_LABELS
+#define SHORT_LABELS 40       /* labels listed under one SHORT of the usual report */
+#endif
 #ifndef SHORT_NAMES
 #define SHORT_NAMES 8
 #endif
@@ -3601,7 +3615,7 @@ if (blk[z][0] == NOKEY) fputs("(top)", g_rep); else { own_inst(g_rep, blk[z][0],
         const i64 *ab = g_any + 4 * (u64)g_db.h->top; i64 side = g_anyhas[g_db.h->top] ? (ab[2] - ab[0] > ab[3] - ab[1] ? ab[2] - ab[0] : ab[3] - ab[1]) : 0, pad = (dx > dy ? dx : dy) / 2;
         if (pad < side / 4000) pad = side / 4000; if (pad < 1) pad = 1;
         win_around(win, a, c2, pad);
-        fprintf(g_rep, "two\t%lld\t%lld\n", (long long)lc->x, (long long)lc->y);
+        fprintf(g_rep, "two\t%lld\t%lld\t%s\t%s\n", (long long)lc->x, (long long)lc->y, g_lay[la->metal].name, g_lay[lc->metal].name);
         u64 roots[2] = {la->root < lc->root ? la->root : lc->root, la->root < lc->root ? lc->root : la->root}; GapCtx gc = {1, NULL, roots, la->root == lc->root ? 1 : 2, (u32)g_db.h->top};
         NetRes tmp; memset(&tmp, 0, sizeof tmp); u64 keep = g_nview, cap = g_view_cap; g_nview = g_ownviews; g_view_cap = OWN_VIEWS;
         rep_view(&gc, &g_th[0], &tmp, win); g_ownviews = g_nview; g_nview = keep; g_view_cap = cap;
@@ -3609,12 +3623,16 @@ if (blk[z][0] == NOKEY) fputs("(top)", g_rep); else { own_inst(g_rep, blk[z][0],
     }
 }
 /* the first line of every report: the answer, then what the numbers in it are measured in */
+static u64 g_nlb_all = 1;       /* how many labels there are in all: with none, nothing is checked and nothing passes */
+static const void *g_lbp; static int g_hits_known;
 static void verdict(u64 ns, u64 no, u64 nf) {
-    printf("%s: %llu short, %llu open, %llu floating label\n", (ns || no) ? "FAIL" : "PASS", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
+    if (!g_nlb_all) printf("NOT CHECKED: there are no labels, so nothing can be reported as short or open (see the lines with ! below)\n");
+    else printf("%s: %llu short, %llu open, %llu floating label\n", (ns || no) ? "FAIL" : "PASS", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
     printf("coordinates and distances are in layout units, %g to 1 um\n", g_db.h->unit);
 }
 static void rep_done(u64 ns, u64 no, u64 nf) {
     if (!g_rep) return;
+    if (!g_nlb_all) fprintf(g_rep, "nolabels\n");
     fprintf(g_rep, "summary\t%llu\t%llu\t%llu\n", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
     if (fclose(g_rep)) die("the report file could not be written: %s", strerror(errno));
     g_rep = NULL;
@@ -3641,6 +3659,34 @@ static void remarks(u64 nlb) {
     if (g_db.h->skipped) printf("! %llu placements with a transform that is not a quarter turn or a mirror were left out when the index was built: what they hold is not checked\n", (unsigned long long)g_db.h->skipped);
     for (int k = 0; k < g_ntl; k++) if (!g_tl[k].found) printf("! no text on layer %llu/%llu%s: --label %llu/%llu=%s names nothing\n", (unsigned long long)g_tl[k].l, (unsigned long long)g_tl[k].t, g_db.txt ? "" : " (this index holds no text at all)", (unsigned long long)g_tl[k].l, (unsigned long long)g_tl[k].t, g_lay[g_tl[k].metal].name);
     if (!nlb) printf("! no labels: without names nothing can be reported as short or open\n");
+    if (g_ntl && g_db.txt) {       /* text of the layout that no --label names */
+        u64 seen[64][3]; int ns = 0, more = 0;
+        for (u64 k = 0; k < g_db.ntxt; k++) {
+            const TextRow *t = &g_db.txt[k]; int z, named = 0;
+            for (int j = 0; j < g_ntl; j++) if (g_tl[j].l == t->layer && g_tl[j].t == t->type) named = 1;
+            if (named) continue;
+            for (z = 0; z < ns; z++) if (seen[z][0] == t->layer && seen[z][1] == t->type) { seen[z][2]++; break; }
+            if (z == ns) { if (ns < 64) { seen[ns][0] = t->layer; seen[ns][1] = t->type; seen[ns][2] = 1; ns++; } else more = 1; }
+        }
+        for (int z = 0; z < ns; z++) printf("! the layout has text on %llu/%llu (%llu in the cells) that no --label names: if it names nets, add --label %llu/%llu=METAL\n", (unsigned long long)seen[z][0], (unsigned long long)seen[z][1], (unsigned long long)seen[z][2], (unsigned long long)seen[z][0], (unsigned long long)seen[z][1]);
+        if (more) printf("! and text on more layers\n");
+    }
+    {   /* a metal no via reaches, when there is more than one metal */
+        int nm = 0; for (int l = 0; l < g_nlay; l++) if (!g_lay[l].isvia) nm++;
+        if (nm > 1) for (int l = 0; l < g_nlay; l++) {
+            if (g_lay[l].isvia) continue;
+            int reached = 0; for (int v = 0; v < g_nlay; v++) if (g_lay[v].isvia && (g_lay[v].lo == l || g_lay[v].hi == l)) reached = 1;
+            if (!reached) printf("! no --via joins %s to another metal: it is checked on its own\n", g_lay[l].name);
+        }
+    }
+    if (g_hits_known && g_lbp) {       /* most labels of a metal on no shape of it: the wrong metal for that text? */
+        const Label *lb = g_lbp;
+        for (int l = 0; l < g_nlay; l++) {
+            if (g_lay[l].isvia) continue;
+            u64 all = 0, fl = 0; for (u64 k = 0; k < nlb; k++) if (lb[k].metal == l) { all++; if (!lb[k].hit) fl++; }
+            if (all >= 4 && fl * 10 >= all * 9) printf("! %llu of the %llu labels for %s are on no %s shape (floating): is %s the right metal for that text?\n", (unsigned long long)fl, (unsigned long long)all, g_lay[l].name, g_lay[l].name, g_lay[l].name);
+        }
+    }
     if (n_box) printf("! %llu times an outline that could not be cut (it crosses or touches itself, or has too many corners) was taken as its box: contacts found through it may be false\n", (unsigned long long)n_box);
 }
 static int nets_report(NetRes *res, int nnet, u64 nlb) {
@@ -3664,7 +3710,7 @@ fprintf(g_rep, "%llu", (unsigned long long)r->nother);
     }
     printf("found: %llu short, %llu open, %llu floating label\n", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
     rep_done(ns, no, nf);
-    return (ns || no) ? 1 : 0;
+    return !g_nlb_all ? 2 : (ns || no) ? 1 : 0;
 }
 static int cmp_lab_root(const void *a, const void *b) {
     const Label *x = a, *y = b; if (x->hit != y->hit) return y->hit - x->hit;
@@ -3745,7 +3791,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--texts")) texts = 1;
         else if (!strcmp(a, "--box")) g_box_mode = 1;
         else if (!strcmp(a, "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
-        else if (a[0] == '-' && a[1] == '-') die("unknown option %s", a);
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
+            printf("nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]]\n"
+                   "     [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]\n"
+                   "nets OUT.odb --texts      the text the index holds\n"
+                   "The first line printed is the answer: PASS, FAIL with the numbers, or NOT CHECKED. Exit code 0, 1, 2.\n"
+                   "short = two names on one piece of connected metal; open = one name on separate pieces; floating label = a text on no shape of its metal.\n"
+                   "The comment at the top of nets.c says more; python3 nets.py check LAYOUT --out DIR ... does every step and draws a page.\n");
+            return 0;
+        }
+        else if (a[0] == '-' && a[1] == '-') die("unknown option %s (--help lists them)", a);
         else if (!in) in = a; else die("too many arguments");
     }
     if (in && texts) return list_texts(in);
@@ -3932,16 +3987,21 @@ int main(int argc, char **argv) {
             }
         }
     }
+    g_nlb_all = nlb;
     double t_collect = now() - tc0;
     NetRes *res = NULL;
     if (nnet) {       /* only the asked nets: follow each from its labels; the whole layout only when one of them is too large for that */
         res = xcalloc((size_t)nnet, sizeof(NetRes)); u64 nshape = 0; int ok = 1; double tf = now();
         for (int k = 0; k < nnet; k++) {
             res[k].name = asked[k]; u64 z; for (z = 0; z < nlb; z++) if (!strcmp(lb[z].name, asked[k])) break;
-            if (z == nlb) die("--net %s: no label has this name", asked[k]);
+            if (z == nlb) {
+                const char *near = NULL; for (u64 q = 0; q < nlb && !near; q++) if (!strcasecmp(lb[q].name, asked[k])) near = lb[q].name;
+                if (near) die("--net %s: no label has this name (there is %s: names are told apart by upper and lower case)", asked[k], near);
+                die("--net %s: no label has this name (nets OUT.odb --texts shows the text there is; --label and --label-depth decide what is taken as a name)", asked[k]);
+            }
             for (int j = 0; j < k; j++) if (!strcmp(asked[j], asked[k])) die("--net %s was given twice", asked[k]);
         }
-        lgrid_build(lb, nlb);
+        g_nlb_all = nlb; lgrid_build(lb, nlb);
         for (int k = 0; k < nnet && ok; k++) ok = follow_net(lb, nlb, top, &res[k], &nshape);
         if (ok) {
             int code = nets_report(res, nnet, nlb);
@@ -3972,7 +4032,7 @@ int main(int argc, char **argv) {
     }
     double t1 = now();
 
-    g_nlabel = nlb; par_for((nlb + CHUNK - 1) / CHUNK, label_task, lb);
+    g_nlabel = nlb; par_for((nlb + CHUNK - 1) / CHUNK, label_task, lb); g_lbp = lb; g_hits_known = 1;
     for (u64 k = 0; k < nlb; k++) if (!lb[k].hit) nfloat++;
     if (nnet) { for (int k = 0; k < nnet; k++) filter_net(lb, nlb, &res[k], (u32)g_db.h->top); return nets_report(res, nnet, nlb); }
     qsort(lb, nlb, sizeof(Label), cmp_lab_root);
@@ -4002,7 +4062,8 @@ int main(int argc, char **argv) {
                 printf("SHORT ");
                 for (u64 z = i, f = 1; z < j; z++) if (z == i || strcmp(lb[z].name, lb[z - 1].name)) { printf("%s%s", f ? "" : "+", lb[z].name); f = 0; }
                 printf("\n");
-                for (u64 z = i; z < j; z++) printf("        label %-6s on %-4s at (%lld, %lld)\n", lb[z].name, g_lay[lb[z].metal].name, (long long)lb[z].x, (long long)lb[z].y);
+                for (u64 z = i; z < j && z < i + (u64)SHORT_LABELS; z++) printf("        label %-6s on %-4s at (%lld, %lld)\n", lb[z].name, g_lay[lb[z].metal].name, (long long)lb[z].x, (long long)lb[z].y);
+                if (j - i > (u64)SHORT_LABELS) printf("        (%llu more labels on this piece of metal)\n", (unsigned long long)(j - i - (u64)SHORT_LABELS));
             }
         }
         i = j;
@@ -4062,6 +4123,6 @@ int main(int argc, char **argv) {
     if (stats) fprintf(stderr, "work: %llu cells, %llu merges kept in the tables, %llu searches, %llu layer pairs searched, %llu element pairs taken from %llu kept kinds; outlines: %llu rows, %llu pieces, %llu tests, %llu uses of a box for an outline that could not be cut; time: connect %.2fs (search with threads %.2fs, small cells (one thread each, side by side) %.2fs, merge %.2fs for %llu contacts), labels %.2fs\n",
             (unsigned long long)no, (unsigned long long)kept, (unsigned long long)g_walks, (unsigned long long)g_pairs, (unsigned long long)g_pair_hit, (unsigned long long)g_pkn,
             (unsigned long long)g_norow, (unsigned long long)g_npiece, (unsigned long long)g_exact_tests, (unsigned long long)g_boxonly, t1 - t0 - t_collect, g_t_search, g_t_small, g_t_merge, (unsigned long long)g_ncon, t2 - t1 + t_collect);
-    return (nshort || nopen) ? 1 : 0;
+    return !g_nlb_all ? 2 : (nshort || nopen) ? 1 : 0;
 }
 #endif
