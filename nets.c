@@ -3138,7 +3138,7 @@ static void res_printf(NetRes *r, const char *fmt, ...) {
 #ifndef VIEW_TOTAL
 #define VIEW_TOTAL 400
 #endif
-static FILE *g_rep; static u64 g_nview;
+static FILE *g_rep; static u64 g_nview, g_view_cap = VIEW_TOTAL;
 static void piece_box(const i64 *q, i64 *o);
 static void rep_printf(NetRes *r, const char *fmt, ...) {
     if (!g_rep) return;
@@ -3152,7 +3152,7 @@ static void rep_piece(NetRes *r, const char *kind, int lay, u32 g, const i64 *q)
 }
 static void rep_view(const GapCtx *c, Th *th, NetRes *r, const i64 *win) {
     if (!g_rep) return;
-    if (g_nview >= (u64)VIEW_TOTAL) { rep_printf(r, "noview\t%d\n", VIEW_TOTAL); return; }
+    if (g_nview >= g_view_cap) { rep_printf(r, "noview\t%llu\n", (unsigned long long)g_view_cap); return; }
     g_nview++; u64 total = 0, shown = 0;
     rep_printf(r, "view\t%lld\t%lld\t%lld\t%lld\n", (long long)win[0], (long long)win[1], (long long)win[2], (long long)win[3]);
     for (int pass = 0; pass < 2; pass++) for (int l = 0; l < g_nlay; l++) {       /* the shapes of the net first: the picture is about them */
@@ -3485,7 +3485,24 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
    Blocks are the placements of the first cell, from the top down, below which the labels are in more than one placement (a top
    cell that only wraps one cell is passed through): "blocklevel" says which cell that is, and a "block" record for each of its
    placements gives the box of that block's shapes in top coordinates.
-   The same cell with the same two points and names in many placements is one thing to mend. */
+   The first finding of each such two labels (the same cell, points and names; not two names that differ in case only) is followed
+   by "two" with the point of the second label in top coordinates and by a view of the shapes around both, at most OWN_VIEWS. */
+#ifndef OWN_VIEWS
+#define OWN_VIEWS 600
+#endif
+static u64 *g_ownseen, g_nownseen, g_cownseen, g_ownviews;
+static int own_first(u64 h) {       /* 1 = this key was not seen before */
+    if (!h) h = 1;
+    if (2 * (g_nownseen + 1) > g_cownseen) {
+        u64 nc = g_cownseen ? g_cownseen * 2 : 1024, *nt = xcalloc(nc, 8);
+        for (u64 k = 0; k < g_cownseen; k++) if (g_ownseen[k]) { u64 i = g_ownseen[k] & (nc - 1); while (nt[i]) i = (i + 1) & (nc - 1); nt[i] = g_ownseen[k]; }
+        free(g_ownseen); g_ownseen = nt; g_cownseen = nc;
+    }
+    u64 i = h & (g_cownseen - 1); while (g_ownseen[i]) { if (g_ownseen[i] == h) return 0; i = (i + 1) & (g_cownseen - 1); }
+    g_ownseen[i] = h; g_nownseen++; return 1;
+}
+static u64 own_mix(u64 h, const void *p, u64 n) { const u8 *b = p; for (u64 k = 0; k < n; k++) { h ^= b[k]; h *= 0x100000001b3ull; } return h; }
+/* The same cell with the same two points and names in many placements is one thing to mend. */
 #ifndef BLOCK_BOXES
 #define BLOCK_BOXES 4000
 #endif
@@ -3503,7 +3520,7 @@ static void own_inst(FILE *f, u64 pi, u64 ei) {
     if (p->rep) { const RepRec *r = &g_db.rep[p->rep - 1]; fprintf(f, "[%llu,%llu]", (unsigned long long)(ei % r->nx), (unsigned long long)(ei / r->nx)); }
 }
 static int cmp_u64v(const void *a, const void *b) { u64 x = *(const u64 *)a, y = *(const u64 *)b; return x < y ? -1 : x > y; }
-static const Label *g_ownlb;
+static const Label *g_ownlb, *g_own_a, *g_own_c; static u64 g_own_h;
 static void own_local(const Label *l, i64 *x, i64 *y);
 static int cmp_own_inst(const void *a, const void *b) {       /* by placement (the top cell first), then by the point in the cell, then by name: the same in every placement of the cell */
     const Label *x = &g_ownlb[*(const u64 *)a], *y = &g_ownlb[*(const u64 *)b];
@@ -3560,8 +3577,12 @@ static void own_write(const char *kind, const Label *lb, u64 n, u64 groups, cons
                 s0 = e;
             }
         free(ix);
+        g_own_a = la; g_own_c = lc;
         if (la) {
             const u64 *pa = la->depth ? g_path + la->path : NULL; i64 ax, ay, cx, cy; own_local(la, &ax, &ay); own_local(lc, &cx, &cy);
+            u32 oc = la->depth ? g_db.pl[pa[2 * (la->depth - 1)]].child : (u32)g_db.h->top;
+            u64 h = 0xcbf29ce484222325ull; h = own_mix(h, kind, 1); h = own_mix(h, &oc, 4); h = own_mix(h, &ax, 8); h = own_mix(h, &ay, 8); h = own_mix(h, &cx, 8); h = own_mix(h, &cy, 8);
+            h = own_mix(h, la->name, strlen(la->name) + 1); h = own_mix(h, lc->name, strlen(lc->name) + 1); g_own_h = h;
             fprintf(g_rep, "\t%s\t%u\t", g_db.str + g_db.cell[la->depth ? g_db.pl[pa[2 * (la->depth - 1)]].child : (u32)g_db.h->top].name, la->depth);
             if (!la->depth) fputs("(top)", g_rep); else for (u32 d = 0; d < la->depth; d++) { if (d) fputc('/', g_rep); own_inst(g_rep, pa[2 * d], pa[2 * d + 1]); }
             fprintf(g_rep, "\t%s\t%lld\t%lld\t%s\t%lld\t%lld\t%lld\t%lld", la->name, (long long)ax, (long long)ay, lc->name, (long long)cx, (long long)cy, (long long)la->x, (long long)la->y);
@@ -3575,6 +3596,17 @@ if (blk[z][0] == NOKEY) fputs("(top)", g_rep); else { own_inst(g_rep, blk[z][0],
     fprintf(g_rep, "\t%llu", (unsigned long long)nn);
     for (u64 z = 0; z < nn && z < (u64)OWN_NAMES; z++) fprintf(g_rep, "\t%s", names[z]);
     fputc('\n', g_rep);
+    if (g_own_a && (strcmp(kind, "short") || strcasecmp(g_own_a->name, g_own_c->name)) && own_first(g_own_h)) {      /* the first of its kind: the shapes around the two labels */
+        const Label *la = g_own_a, *lc = g_own_c; i64 a[2] = {la->x, la->y}, c2[2] = {lc->x, lc->y}, win[4], dx = a[0] > c2[0] ? a[0] - c2[0] : c2[0] - a[0], dy = a[1] > c2[1] ? a[1] - c2[1] : c2[1] - a[1];
+        const i64 *ab = g_any + 4 * (u64)g_db.h->top; i64 side = g_anyhas[g_db.h->top] ? (ab[2] - ab[0] > ab[3] - ab[1] ? ab[2] - ab[0] : ab[3] - ab[1]) : 0, pad = (dx > dy ? dx : dy) / 2;
+        if (pad < side / 4000) pad = side / 4000; if (pad < 1) pad = 1;
+        win_around(win, a, c2, pad);
+        fprintf(g_rep, "two\t%lld\t%lld\n", (long long)lc->x, (long long)lc->y);
+        u64 roots[2] = {la->root < lc->root ? la->root : lc->root, la->root < lc->root ? lc->root : la->root}; GapCtx gc = {1, NULL, roots, la->root == lc->root ? 1 : 2, (u32)g_db.h->top};
+        NetRes tmp; memset(&tmp, 0, sizeof tmp); u64 keep = g_nview, cap = g_view_cap; g_nview = g_ownviews; g_view_cap = OWN_VIEWS;
+        rep_view(&gc, &g_th[0], &tmp, win); g_ownviews = g_nview; g_nview = keep; g_view_cap = cap;
+        if (tmp.rep) fputs(tmp.rep, g_rep); free(tmp.rep);
+    }
 }
 /* the first line of every report: the answer, then what the numbers in it are measured in */
 static void verdict(u64 ns, u64 no, u64 nf) {
