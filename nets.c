@@ -2013,6 +2013,7 @@ int main(int argc, char **argv) {
 #endif
 /* ==================== part 2: opens and shorts on the index ==================== */
 #ifndef BUILD_TABLE
+#include <strings.h>
 /* below these sizes the plain way is used; the tests build with all of them at 0 so that small cases take the other paths too */
 #define COORD_MAX ((i64)1 << 61)      /* every coordinate used stays inside this, so sums and differences of two fit 64 bits */
 #ifndef JOIN_MIN
@@ -2937,7 +2938,8 @@ static void do_cell(u32 ci, Th *solo) {
 typedef struct { u32 *cells; u64 n; } Small;
 static void small_task(void *vs, u64 chunk, int tid) { Small *sm = vs; for (u64 k = chunk * 8; k < (chunk + 1) * 8 && k < sm->n; k++) do_cell(sm->cells[k], &g_th[tid]); }
 
-typedef struct { const char *name; int metal; i64 x, y; u64 root; int hit; } Label;
+typedef struct { const char *name; int metal; i64 x, y; u64 root; int hit; u32 depth; u64 path, txt; } Label;      /* depth, path: where its cell is placed (g_path[path ..]: placement and element, one pair per level; 0 levels = the top cell); txt: the text row it was made from (a label of a file: a number of its own) */
+static u64 *g_path, g_npath, g_cpath;
 static u64 g_nlabel;
 /* labels from the text stored in the index: every text of a wanted layer, once for every placement of its cell */
 typedef struct { u64 l, t, found; int metal; } TextLay;
@@ -2955,8 +2957,9 @@ static int text_need(u32 ci, int depth) {
     return need;
 }
 /* st[d] = the placement (x, y, turn) that leads from level d to level d + 1; a point of this cell goes up through them one by one */
+static u64 g_pst[65][2];          /* the placement and the element of it taken at each level on the way down */
 static void text_walk(u32 ci, int depth, i64 (*st)[3]) {
-    const CellRec *c = &g_db.cell[ci];
+    const CellRec *c = &g_db.cell[ci]; u64 poff = NOKEY;
     if (g_label_depth < 0 || depth <= g_label_depth)
         for (u64 k = g_t0[ci]; k < g_t0[ci + 1]; k++) {
             const TextRow *t = &g_db.txt[k]; int j = text_lay(t); if (j < 0) continue;
@@ -2968,7 +2971,8 @@ static void text_walk(u32 ci, int depth, i64 (*st)[3]) {
             }
             if (b[0] > COORD_MAX || b[0] < -COORD_MAX || b[1] > COORD_MAX || b[1] < -COORD_MAX) die("a text is outside the range of coordinates");
             if (g_ntlb == g_ctlb) { g_ctlb = g_ctlb ? g_ctlb * 2 : 64; g_tlb = xrealloc(g_tlb, sizeof(Label) * g_ctlb); }
-            Label *l = &g_tlb[g_ntlb++]; memset(l, 0, sizeof *l); l->name = g_db.tstr + t->soff; l->metal = g_tl[j].metal; l->x = b[0]; l->y = b[1]; g_tl[j].found++;
+            if (poff == NOKEY) { poff = g_npath; if (g_npath + 2 * (u64)depth > g_cpath) { g_cpath = (g_npath + 2 * (u64)depth) * 2 + 64; g_path = xrealloc(g_path, 8 * g_cpath); } for (int d = 0; d < depth; d++) { g_path[g_npath++] = g_pst[d][0]; g_path[g_npath++] = g_pst[d][1]; } }
+            Label *l = &g_tlb[g_ntlb++]; memset(l, 0, sizeof *l); l->name = g_db.tstr + t->soff; l->metal = g_tl[j].metal; l->x = b[0]; l->y = b[1]; l->depth = (u32)depth; l->path = poff; l->txt = k; g_tl[j].found++;
         }
     if (depth >= 64 || (g_label_depth >= 0 && depth >= g_label_depth)) return;
     for (u64 k = 0; k < c->np; k++) {
@@ -2978,7 +2982,7 @@ static void text_walk(u32 ci, int depth, i64 (*st)[3]) {
         for (u64 j = 0; j < ny; j++) for (u64 i = 0; i < nx; i++) {
             i128 x = (i128)p->x + (i128)i * ax + (i128)j * bx, y = (i128)p->y + (i128)i * ay + (i128)j * by;
             if (x > COORD_MAX || x < -COORD_MAX || y > COORD_MAX || y < -COORD_MAX) die("a placement is outside the range of coordinates");
-            st[depth][0] = (i64)x; st[depth][1] = (i64)y; st[depth][2] = p->ori; text_walk(p->child, depth + 1, st);
+            st[depth][0] = (i64)x; st[depth][1] = (i64)y; st[depth][2] = p->ori; g_pst[depth][0] = c->p0 + k; g_pst[depth][1] = j * nx + i; text_walk(p->child, depth + 1, st);
         }
     }
 }
@@ -3467,6 +3471,107 @@ static void filter_net(const Label *lb, u64 nlb, NetRes *r, u32 top) {
     free(roots); res_tidy(r);
     for (u64 z = 0; z < r->nother && z < (u64)SHORT_NAMES; z++) { res_printf(r, "  short with %s: the way is not traced (the whole layout was worked out because a net asked for is too large to follow; --follow-max N follows it all the same)\n", r->other[z]); rep_printf(r, "shortwith\t%s\t-\t0\t0\t-\t0\t0\t0\n", r->other[z]); }
 }
+/* ---- whose finding is it ----
+   Every label knows the way down to the cell its text is in. The lowest cell that holds all the labels of a finding is its owner:
+   what is wrong was put together there (inside it, or between the cells it places). Written for every finding, also those the
+   list leaves out:  own, kind, labels, groups, different texts, owner cell, its depth, the way to it, a label of the finding in
+   the coordinates of the owner and of the top cell with its metal; then two labels of one and the same placement of a cell that
+   should not be as they are: for a short two different names on this piece of metal (two that differ in more than upper and
+   lower case when there are such), for an open the name on two separate pieces: that cell, its depth, the way to it, and each
+   of the two with its name and its point in the cell ("-" and zeros when no placement has such two: for a short every name
+   comes from another cell, so it may be one net seen from several cells). The highest such placement is taken, and in it the
+   labels that come first by their point in the cell, so every placement of the cell gives the same two. Then
+   the blocks the labels are in (at most OWN_BLOCKS, "(top)" = above the blocks), then the names (at most OWN_NAMES).
+   Blocks are the placements of the first cell, from the top down, below which the labels are in more than one placement (a top
+   cell that only wraps one cell is passed through): "blocklevel" says which cell that is.
+   The same cell with the same two points and names in many placements is one thing to mend. */
+static u32 g_bdepth;       /* the level of the blocks: 0 = the placements of the top cell */
+#ifndef OWN_BLOCKS
+#define OWN_BLOCKS 6
+#endif
+#ifndef OWN_NAMES
+#define OWN_NAMES 8
+#endif
+static void own_inst(FILE *f, u64 pi, u64 ei) {
+    const Place *p = &g_db.pl[pi];
+    if (p->name) { for (const char *c = g_db.str + p->name; *c; c++) fputc((unsigned char)*c < 32 ? '?' : *c, f); }
+    else fprintf(f, "@%lld,%lld", (long long)p->x, (long long)p->y);       /* no name: where it is placed in its parent, which stays the same from run to run */
+    if (p->rep) { const RepRec *r = &g_db.rep[p->rep - 1]; fprintf(f, "[%llu,%llu]", (unsigned long long)(ei % r->nx), (unsigned long long)(ei / r->nx)); }
+}
+static int cmp_u64v(const void *a, const void *b) { u64 x = *(const u64 *)a, y = *(const u64 *)b; return x < y ? -1 : x > y; }
+static const Label *g_ownlb;
+static void own_local(const Label *l, i64 *x, i64 *y);
+static int cmp_own_inst(const void *a, const void *b) {       /* by placement (the top cell first), then by the point in the cell, then by name: the same in every placement of the cell */
+    const Label *x = &g_ownlb[*(const u64 *)a], *y = &g_ownlb[*(const u64 *)b];
+    if (x->depth != y->depth) return x->depth < y->depth ? -1 : 1;
+    if (x->depth && x->path != y->path) return x->path < y->path ? -1 : 1;
+    i64 ax, ay, bx, by; own_local(x, &ax, &ay); own_local(y, &bx, &by);
+    if (ax != bx) return ax < bx ? -1 : 1;
+    if (ay != by) return ay < by ? -1 : 1;
+    int c = strcmp(x->name, y->name); if (c) return c;
+    return *(const u64 *)a < *(const u64 *)b ? -1 : *(const u64 *)a > *(const u64 *)b;
+}
+static void own_local(const Label *l, i64 *x, i64 *y) { if (l->depth && l->txt < g_db.ntxt) { *x = g_db.txt[l->txt].x; *y = g_db.txt[l->txt].y; } else { *x = l->x; *y = l->y; } }
+/* lb[0..n): the labels of one finding (all on shapes). names: its names in order, nn of them */
+static void own_write(const char *kind, const Label *lb, u64 n, u64 groups, const char **names, u64 nn) {
+    if (!g_rep || !n) return;
+    u32 depth = lb[0].depth; const u64 *p0 = lb[0].depth ? g_path + lb[0].path : NULL;
+    u64 blk[OWN_BLOCKS][2]; int nblk = 0, more = 0;
+    u64 *tx = xmalloc(8 * n);
+    for (u64 k = 0; k < n; k++) {
+        const u64 *pk = lb[k].depth ? g_path + lb[k].path : NULL; u32 d = 0;
+        while (d < depth && d < lb[k].depth && pk[2 * d] == p0[2 * d] && pk[2 * d + 1] == p0[2 * d + 1]) d++;
+        depth = d; tx[k] = lb[k].txt;
+        u64 b0 = lb[k].depth > g_bdepth ? pk[2 * g_bdepth] : NOKEY, b1 = lb[k].depth > g_bdepth ? pk[2 * g_bdepth + 1] : 0; int z;
+        for (z = 0; z < nblk; z++) if (blk[z][0] == b0 && blk[z][1] == b1) break;
+        if (z == nblk) { if (nblk < OWN_BLOCKS) { blk[nblk][0] = b0; blk[nblk][1] = b1; nblk++; } else more = 1; }
+    }
+    qsort(tx, n, 8, cmp_u64v); u64 ndist = 0; for (u64 k = 0; k < n; k++) if (!k || tx[k] != tx[k - 1]) ndist++;
+    free(tx);
+    /* the first label in the coordinates of the owner: from its own cell up through the placements below the owner */
+    i64 b[4], o[4]; u32 ocell = (u32)g_db.h->top;
+    if (lb[0].txt < g_db.ntxt && lb[0].depth) { const TextRow *t = &g_db.txt[lb[0].txt]; b[0] = b[2] = t->x; b[1] = b[3] = t->y; } else { b[0] = b[2] = lb[0].x; b[1] = b[3] = lb[0].y; }
+    for (u32 d = lb[0].depth; d-- > depth;) {
+        const Place *p = &g_db.pl[p0[2 * d]]; i128 x = p->x, y = p->y;
+        if (p->rep) { const RepRec *r = &g_db.rep[p->rep - 1]; u64 i = p0[2 * d + 1] % r->nx, j = p0[2 * d + 1] / r->nx; x += (i128)i * r->ax + (i128)j * r->bx; y += (i128)i * r->ay + (i128)j * r->by; }
+        box_fwd(b, (i64)x, (i64)y, p->ori, o); memcpy(b, o, sizeof b);
+    }
+    if (depth) ocell = g_db.pl[p0[2 * (depth - 1)]].child;
+    fprintf(g_rep, "own\t%s\t%llu\t%llu\t%llu\t%s\t%u\t", kind, (unsigned long long)n, (unsigned long long)groups, (unsigned long long)ndist, g_db.str + g_db.cell[ocell].name, depth);
+    if (!depth) fputs("(top)", g_rep); else for (u32 d = 0; d < depth; d++) { if (d) fputc('/', g_rep); own_inst(g_rep, p0[2 * d], p0[2 * d + 1]); }
+    fprintf(g_rep, "\t%lld\t%lld\t%lld\t%lld\t%s", (long long)b[0], (long long)b[1], (long long)lb[0].x, (long long)lb[0].y, g_lay[lb[0].metal].name);
+    {   /* two labels of one placement that should not be as they are: the highest such placement */
+        const Label *la = NULL, *lc = NULL; int isshort = !strcmp(kind, "short");
+        u64 *ix = xmalloc(8 * n); for (u64 k = 0; k < n; k++) ix[k] = k;
+        g_ownlb = lb; qsort(ix, n, 8, cmp_own_inst);
+        for (int pass = 0; pass < (isshort ? 2 : 1) && !la; pass++)        /* a short: first two names that differ in more than case */
+            for (u64 s0 = 0; s0 < n && !la;) {
+                u64 e = s0 + 1; const Label *x = &lb[ix[s0]];
+                while (e < n && lb[ix[e]].depth == x->depth && (!x->depth || lb[ix[e]].path == x->path)) e++;
+                for (u64 k = s0 + 1; k < e && !la; k++) {
+                    const Label *y = &lb[ix[k]];
+                    int differ = isshort ? (pass ? strcmp(x->name, y->name) != 0 : strcasecmp(x->name, y->name) != 0) : x->root != y->root;
+                    if (differ) { la = x; lc = y; }
+                }
+                s0 = e;
+            }
+        free(ix);
+        if (la) {
+            const u64 *pa = la->depth ? g_path + la->path : NULL; i64 ax, ay, cx, cy; own_local(la, &ax, &ay); own_local(lc, &cx, &cy);
+            fprintf(g_rep, "\t%s\t%u\t", g_db.str + g_db.cell[la->depth ? g_db.pl[pa[2 * (la->depth - 1)]].child : (u32)g_db.h->top].name, la->depth);
+            if (!la->depth) fputs("(top)", g_rep); else for (u32 d = 0; d < la->depth; d++) { if (d) fputc('/', g_rep); own_inst(g_rep, pa[2 * d], pa[2 * d + 1]); }
+            fprintf(g_rep, "\t%s\t%lld\t%lld\t%s\t%lld\t%lld\t%lld\t%lld", la->name, (long long)ax, (long long)ay, lc->name, (long long)cx, (long long)cy, (long long)la->x, (long long)la->y);
+        } else fputs("\t-\t0\t-\t-\t0\t0\t-\t0\t0\t0\t0", g_rep);
+    }
+    fprintf(g_rep, "\t%d%s", nblk, more ? "+" : "");
+    for (int z = 0; z < nblk; z++) {
+        fputc('\t', g_rep);
+if (blk[z][0] == NOKEY) fputs("(top)", g_rep); else { own_inst(g_rep, blk[z][0], blk[z][1]); fprintf(g_rep, " (%s)", g_db.str + g_db.cell[g_db.pl[blk[z][0]].child].name); }
+    }
+    fprintf(g_rep, "\t%llu", (unsigned long long)nn);
+    for (u64 z = 0; z < nn && z < (u64)OWN_NAMES; z++) fprintf(g_rep, "\t%s", names[z]);
+    fputc('\n', g_rep);
+}
 /* the first line of every report: the answer, then what the numbers in it are measured in */
 static void verdict(u64 ns, u64 no, u64 nf) {
     printf("%s: %llu short, %llu open, %llu floating label\n", (ns || no) ? "FAIL" : "PASS", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
@@ -3724,7 +3829,6 @@ int main(int argc, char **argv) {
             if (g_lay[l].isvia) fprintf(g_rep, "\t%s\t%s", g_lay[g_lay[l].lo].name, g_lay[g_lay[l].hi].name);
             fprintf(g_rep, "\n");
         }
-        if (g_db.h->top != (u64)top) die("the top cell changed");
         i64 *ab = g_any + 4 * (u64)top; if (g_anyhas[top]) fprintf(g_rep, "extent\t%lld\t%lld\t%lld\t%lld\n", (long long)ab[0], (long long)ab[1], (long long)ab[2], (long long)ab[3]);
     }
     double tc0 = now();
@@ -3739,11 +3843,12 @@ int main(int argc, char **argv) {
             if (!got || line[0] == '#') continue;
             char *t1_ = strchr(line, '\t'), *t2 = t1_ ? strchr(t1_ + 1, '\t') : NULL, *t3 = t2 ? strchr(t2 + 1, '\t') : NULL, *e1, *e2;
             if (!t3 || !t3[1]) die("%s line %ld: expected METAL, x, y, NAME separated by tabs", labfile, lineno);
+            if (strchr(t3 + 1, '\t')) die("%s line %ld: a name cannot hold a tab", labfile, lineno);
             int m = lay_find(line, (u64)(t1_ - line)); if (m < 0 || g_lay[m].isvia) die("%s line %ld: metal '%.*s' was not given with --metal", labfile, lineno, (int)(t1_ - line), line);
             long long x = strtoll(t1_ + 1, &e1, 10), y = strtoll(t2 + 1, &e2, 10);
             if (e1 != t2 || e2 != t3 || e1 == t1_ + 1 || e2 == t2 + 1) die("%s line %ld: x and y must be whole numbers", labfile, lineno);
             if (nlb == clb) { clb = clb ? clb * 2 : 64; lb = xrealloc(lb, sizeof(Label) * clb); }
-            Label *l = &lb[nlb++]; memset(l, 0, sizeof *l); l->name = strdup(t3 + 1); l->metal = m; if (__builtin_mul_overflow((i64)x, (i64)labscale, &l->x) || __builtin_mul_overflow((i64)y, (i64)labscale, &l->y) || l->x > COORD_MAX || l->x < -COORD_MAX || l->y > COORD_MAX || l->y < -COORD_MAX) die("%s line %ld: the point is outside the range of coordinates", labfile, lineno);
+            Label *l = &lb[nlb++]; memset(l, 0, sizeof *l); l->name = strdup(t3 + 1); l->metal = m; l->txt = ~(u64)nlb; if (__builtin_mul_overflow((i64)x, (i64)labscale, &l->x) || __builtin_mul_overflow((i64)y, (i64)labscale, &l->y) || l->x > COORD_MAX || l->x < -COORD_MAX || l->y > COORD_MAX || l->y < -COORD_MAX) die("%s line %ld: the point is outside the range of coordinates", labfile, lineno);
         }
         free(line); fclose(lf);
     }
@@ -3763,6 +3868,16 @@ int main(int argc, char **argv) {
         static i64 st[65][3];
         if (text_need((u32)g_db.h->top, 0)) text_walk((u32)g_db.h->top, 0, st);
         if (g_ntlb) { if (nlb + g_ntlb > clb) { clb = nlb + g_ntlb; lb = xrealloc(lb, sizeof(Label) * clb); } memcpy(lb + nlb, g_tlb, sizeof(Label) * g_ntlb); nlb += g_ntlb; free(g_tlb); }
+    }
+    if (g_rep) {      /* the level of the blocks: below the cells that all the labels under them have in common (a top cell that wraps one cell is passed through) */
+        u32 bcell = top; g_bdepth = 0;
+        for (;;) {
+            u64 first = NOKEY; int same = 1;
+            for (u64 k = 0; k < nlb && same; k++) { if (lb[k].depth <= g_bdepth) continue; const u64 *pk = g_path + lb[k].path + 2 * g_bdepth; if (first == NOKEY) first = k; else { const u64 *pf = g_path + lb[first].path + 2 * g_bdepth; if (pk[0] != pf[0] || pk[1] != pf[1]) same = 0; } }
+            if (first == NOKEY || !same) break;
+            bcell = g_db.pl[g_path[lb[first].path + 2 * g_bdepth]].child; g_bdepth++;
+        }
+        fprintf(g_rep, "blocklevel\t%u\t%s\n", g_bdepth, g_db.str + g_db.cell[bcell].name);
     }
     double t_collect = now() - tc0;
     NetRes *res = NULL;
@@ -3822,6 +3937,10 @@ int main(int argc, char **argv) {
         ng++;
         if (names > 1) {
             nshort++;
+            if (g_rep) {
+                const char **nm = xmalloc(sizeof(char *) * (size_t)names); u64 q = 0; for (u64 z = i; z < j; z++) if (z == i || strcmp(lb[z].name, lb[z - 1].name)) nm[q++] = lb[z].name;
+                own_write("short", lb + i, j - i, 1, nm, q); free(nm);
+            }
             if (g_rep && nshort <= limit) {
                 fprintf(g_rep, "short"); for (u64 z = i; z < j; z++) if (z == i || strcmp(lb[z].name, lb[z - 1].name)) fprintf(g_rep, "\t%s", lb[z].name);
                 fprintf(g_rep, "\n"); for (u64 z = i; z < j && z < i + 200; z++) fprintf(g_rep, "label\t%s\t%s\t%lld\t%lld\t1\n", lb[z].name, g_lay[lb[z].metal].name, (long long)lb[z].x, (long long)lb[z].y);
@@ -3840,6 +3959,7 @@ int main(int argc, char **argv) {
         u64 j = i, groups = 0; while (j < nhit && !strcmp(byname[j].name, byname[i].name)) { if (j == i || byname[j].root != byname[j - 1].root) groups++; j++; }
         if (groups > 1) {
             nopen++;
+            if (g_rep) { const char *nm = byname[i].name; own_write("open", byname + i, j - i, groups, &nm, 1); }
             if (g_rep && nopen <= limit) fprintf(g_rep, "open\t%s\t%llu\n", byname[i].name, (unsigned long long)groups);
             if ((!brief || g_rep) && nopen <= limit) {
                 if (!brief) printf("OPEN  %s: %llu separate groups, labels at", byname[i].name, (unsigned long long)groups);
