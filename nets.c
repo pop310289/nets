@@ -3668,8 +3668,13 @@ static void remarks(u64 nlb) {
             for (z = 0; z < ns; z++) if (seen[z][0] == t->layer && seen[z][1] == t->type) { seen[z][2]++; break; }
             if (z == ns) { if (ns < 64) { seen[ns][0] = t->layer; seen[ns][1] = t->type; seen[ns][2] = 1; ns++; } else more = 1; }
         }
-        for (int z = 0; z < ns; z++) printf("! the layout has text on %llu/%llu (%llu in the cells) that no --label names: if it names nets, add --label %llu/%llu=METAL\n", (unsigned long long)seen[z][0], (unsigned long long)seen[z][1], (unsigned long long)seen[z][2], (unsigned long long)seen[z][0], (unsigned long long)seen[z][1]);
-        if (more) printf("! and text on more layers\n");
+        for (int a = 1; a < ns; a++) for (int b = a; b > 0 && seen[b][2] > seen[b - 1][2]; b--) for (int q = 0; q < 3; q++) { u64 t = seen[b][q]; seen[b][q] = seen[b - 1][q]; seen[b - 1][q] = t; }      /* the layers with the most text first */
+        if (ns == 1 && !more) printf("! text on %llu/%llu (%llu in the cells) is not named by any --label: if it names nets, add --label %llu/%llu=METAL\n", (unsigned long long)seen[0][0], (unsigned long long)seen[0][1], (unsigned long long)seen[0][2], (unsigned long long)seen[0][0], (unsigned long long)seen[0][1]);
+        else if (ns) {
+            printf("! text on %d%s layers is not named by any --label:", ns, more ? " or more" : "");
+            for (int z = 0; z < ns && z < 5; z++) printf("%s %llu/%llu (%llu)", z ? "," : "", (unsigned long long)seen[z][0], (unsigned long long)seen[z][1], (unsigned long long)seen[z][2]);
+            printf("%s; if one of them names nets, add --label LAYER/TYPE=METAL (nets OUT.odb --texts shows what is on each)\n", ns > 5 ? ", ..." : "");
+        }
     }
     {   /* a metal no via reaches, when there is more than one metal */
         int nm = 0; for (int l = 0; l < g_nlay; l++) if (!g_lay[l].isvia) nm++;
