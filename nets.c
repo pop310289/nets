@@ -7,13 +7,16 @@
  *   The short way, with nets.py next to this file (it compiles, builds the index, checks and writes a page with pictures):
  *        python3 nets.py check LAYOUT --out DIR --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1
  *
- *   nets OUT.odb --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1 --label 69/5=M2 [--label-depth N|all]
+ *   nets OUT.odb --metal M1=68/20 --metal M2=69/20 --via VIA1=68/44:M1:M2 --label 68/5=M1 --label 69/5=M2 [--label-depth N|all] [--label-skip CELL]...
  *                [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]
  *        The first line printed is the answer: "PASS: ..." or "FAIL: a short, b open, c floating label"; the second says what
  *        coordinates are measured in. Exit code 0 = no short and no open, 1 = some, 2 = it could not be worked out.
  *        --label L/T=METAL: the text of layer L, type T names the METAL shape under its point. The text was stored in the index
  *                 by build --shapes; text inside a placed cell counts once for every placement of that cell.
  *                 --label-depth N: only text at most N levels below the top (0 = the top cell alone); all = every level, as without it.
+ *                 --label-skip CELL: the text in this cell and in everything it places is not taken (may be repeated; * in CELL
+ *                 stands for any run of letters). For cells that carry names of their own inside, such as a memory or a pad:
+ *                 their names are not names of the chip and would be reported as shorts and opens of it.
  *        --labels FILE: more labels, one per line, METAL <tab> x <tab> y <tab> NAME (top coordinates; x and y are multiplied by --labels-scale)
  *        --net NAME: only this net (may be repeated). It is followed outward from its labels, shape by shape, and the rest of the
  *                 layout is not worked out; a net with very many shapes (a supply net) is answered from the whole layout instead.
@@ -29,8 +32,8 @@
  *        --report FILE: the findings once more for a program to read, with the shapes around each place and, for the whole layout,
  *                 whose finding each one is (see "--report FILE" and "whose finding is it" below). nets.py draws a page from it.
  *        --brief: the numbers only.  --stats: memory and work done, on stderr.  --box: every shape counts as its box.
- *   nets OUT.odb --texts      what text the index holds, per text layer and type: in the top cell, in cells below, examples.
- *                 Look at it first to choose --label and --label-depth.
+ *   nets OUT.odb --texts      what text the index holds, per text layer and type: in the top cell, in cells below, examples;
+ *                 then the cells with the most text at and below them. Look at it first to choose --label, --label-depth, --label-skip.
  *
  * Rules (the same as check.c --exact; with --box every shape counts as its box, like check.c without --exact):
  *   same metal layer : two shapes are connected when they overlap or share a piece of edge (longer than a point).
@@ -2957,11 +2960,31 @@ typedef struct { u64 l, t, found; int metal; } TextLay;
 static TextLay g_tl[MAXSHL]; static int g_ntl; static long g_label_depth = -1;
 static u64 *g_t0;                 /* the text rows of cell k are g_t0[k] .. g_t0[k + 1] */
 static u8 *g_tneed;               /* per cell: 0 not looked at yet, 1 no wanted text at or below it, 2 some */
+#define MAXSKIP 1024
+static const char *g_skip[MAXSKIP]; static int g_nskip; static u64 g_skipn[MAXSKIP], g_skiph[MAXSKIP];      /* --label-skip: the patterns, how many cells each one names, and at how many of them wanted text was in fact cut off */
+static u8 *g_tneed0, *g_thit;     /* per cell: as g_tneed, with nothing left out; 1 = the walk stopped here and there was wanted text at or below */
+static u8 *g_tskip;               /* per cell: 1 = its text and the text of everything it places is not taken */
+static int glob_is(const char *p, const char *s) {      /* does the name s fit the pattern p? only * is special: any run of characters, none too */
+    for (; *p; p++, s++) {
+        if (*p == '*') { while (*p == '*') p++; if (!*p) return 1; for (; *s; s++) if (glob_is(p, s)) return 1; return 0; }
+        if (*p != *s) return 0;
+    }
+    return !*s;
+}
 static Label *g_tlb; static u64 g_ntlb, g_ctlb;
 static int text_lay(const TextRow *t) { for (int j = 0; j < g_ntl; j++) if (g_tl[j].l == t->layer && g_tl[j].t == t->type) return j; return -1; }
+static int text_need0(u32 ci, int depth) {
+    if (g_tneed0[ci]) return g_tneed0[ci] == 2;
+    g_tneed0[ci] = 1; int need = 0; const CellRec *c = &g_db.cell[ci];
+    for (u64 k = g_t0[ci]; k < g_t0[ci + 1] && !need; k++) if (text_lay(&g_db.txt[k]) >= 0) need = 1;
+    if (depth < 64) for (u64 k = 0; k < c->np; k++) { const Place *p = &g_db.pl[c->p0 + k]; if (p->child != NOCELL && text_need0(p->child, depth + 1)) need = 1; }
+    if (need) g_tneed0[ci] = 2;
+    return need;
+}
 static int text_need(u32 ci, int depth) {
     if (g_tneed[ci]) return g_tneed[ci] == 2;
     g_tneed[ci] = 1; int need = 0; const CellRec *c = &g_db.cell[ci];
+    if (g_tskip && g_tskip[ci]) { if (text_need0(ci, depth)) g_thit[ci] = 1; return 0; }
     for (u64 k = g_t0[ci]; k < g_t0[ci + 1] && !need; k++) if (text_lay(&g_db.txt[k]) >= 0) need = 1;
     if (depth < 64) for (u64 k = 0; k < c->np; k++) { const Place *p = &g_db.pl[c->p0 + k]; if (p->child != NOCELL && text_need(p->child, depth + 1)) need = 1; }
     if (need) g_tneed[ci] = 2;
@@ -3632,6 +3655,7 @@ static void verdict(u64 ns, u64 no, u64 nf) {
 }
 static void rep_done(u64 ns, u64 no, u64 nf) {
     if (!g_rep) return;
+    if (g_tskip) for (int k = 0; k < g_nskip; k++) { fputs("leftout\t", g_rep); for (const char *c = g_skip[k]; *c; c++) fputc((unsigned char)*c < 32 ? '?' : *c, g_rep); fprintf(g_rep, "\t%llu\t%llu\n", (unsigned long long)g_skiph[k], (unsigned long long)g_skipn[k]); }
     if (!g_nlb_all) fprintf(g_rep, "nolabels\n");
     fprintf(g_rep, "summary\t%llu\t%llu\t%llu\n", (unsigned long long)ns, (unsigned long long)no, (unsigned long long)nf);
     if (fclose(g_rep)) die("the report file could not be written: %s", strerror(errno));
@@ -3657,7 +3681,12 @@ static void out_release(u64 ns, u64 no, u64 nf) {
 static void remarks(u64 nlb) {
     u64 n_box = 0; for (int k = 0; k < g_jobs; k++) n_box += g_th[k].boxonly;
     if (g_db.h->skipped) printf("! %llu placements with a transform that is not a quarter turn or a mirror were left out when the index was built: what they hold is not checked\n", (unsigned long long)g_db.h->skipped);
-    for (int k = 0; k < g_ntl; k++) if (!g_tl[k].found) printf("! no text on layer %llu/%llu%s: --label %llu/%llu=%s names nothing\n", (unsigned long long)g_tl[k].l, (unsigned long long)g_tl[k].t, g_db.txt ? "" : " (this index holds no text at all)", (unsigned long long)g_tl[k].l, (unsigned long long)g_tl[k].t, g_lay[g_tl[k].metal].name);
+    for (int k = 0; k < g_ntl; k++) if (!g_tl[k].found) printf("! no text on layer %llu/%llu%s: --label %llu/%llu=%s names nothing\n", (unsigned long long)g_tl[k].l, (unsigned long long)g_tl[k].t, !g_db.txt ? " (this index holds no text at all)" : g_nskip ? " outside the cells left out with --label-skip" : "", (unsigned long long)g_tl[k].l, (unsigned long long)g_tl[k].t, g_lay[g_tl[k].metal].name);
+    if (g_nskip && !g_tskip) printf("! --label-skip changes nothing: it leaves out text of the layout, and none was asked for with --label\n");
+    else for (int k = 0; k < g_nskip; k++) {
+        if (!g_skiph[k]) printf("! --label-skip %s changes nothing: no text of a --label layer is reached through the %llu cell%s of this name (not placed under the top cell, no such text, or inside another cell left out)\n", g_skip[k], (unsigned long long)g_skipn[k], g_skipn[k] == 1 ? "" : "s");
+        else { printf("! --label-skip %s: the text in %llu cell%s and in what %s was not taken as names", g_skip[k], (unsigned long long)g_skiph[k], g_skiph[k] == 1 ? "" : "s", g_skiph[k] == 1 ? "it places" : "they place"); if (g_skipn[k] != g_skiph[k]) printf(" (the name fits %llu cells)", (unsigned long long)g_skipn[k]); printf("\n"); }
+    }
     if (!nlb) printf("! no labels: without names nothing can be reported as short or open\n");
     if (g_ntl && g_db.txt) {       /* text of the layout that no --label names */
         u64 seen[64][3]; int ns = 0, more = 0;
@@ -3774,6 +3803,24 @@ static int list_texts(const char *in) {
     }
     if (unplaced) printf("  (%llu more in cells that are not placed under the top cell)\n", (unsigned long long)unplaced);
     printf("--label-depth 0 takes only what is in the top cell; N takes what is at most N levels down; without it everything is taken.\n");
+    {   /* the cells with the most text at and below them (children before parents: q holds parents first) */
+        double *own = xcalloc(nc ? nc : 1, sizeof(double)), *sub = xcalloc(nc ? nc : 1, sizeof(double)); u32 best[8]; int nb = 0;
+        for (u64 k = 0; k < g_db.ntxt; k++) own[g_db.txt[k].cell] += 1;
+        for (u64 z = nq; z-- > 0;) {
+            u32 ci = q[z]; const CellRec *c = &g_db.cell[ci]; sub[ci] = own[ci];
+            for (u64 j = 0; j < c->np; j++) { const Place *p = &g_db.pl[c->p0 + j]; if (p->child == NOCELL) continue; sub[ci] += sub[p->child] * (p->rep ? (double)g_db.rep[p->rep - 1].nx * (double)g_db.rep[p->rep - 1].ny : 1.0); }
+        }
+        for (u64 z = 0; z < nq; z++) {
+            u32 ci = q[z]; if (ci == top || sub[ci] <= 0) continue; int at = nb;
+            while (at > 0) { double a = sub[ci] * inst[ci], b = sub[best[at - 1]] * inst[best[at - 1]]; if (a > b || (a == b && strcmp(g_db.str + g_db.cell[ci].name, g_db.str + g_db.cell[best[at - 1]].name) < 0)) at--; else break; }
+            if (at >= 8) continue;
+            for (int m = nb < 8 ? nb : 7; m > at; m--) best[m] = best[m - 1];
+            best[at] = ci; if (nb < 8) nb++;
+        }
+        if (nb) printf("cells with the most text at and below them, after every placement (--label-skip CELL leaves out the text of a cell and of all it places; * in CELL = any run of letters):\n");
+        for (int m = 0; m < nb; m++) { u32 ci = best[m]; printf("  %s: %.0f (%.0f in the cell itself, placed %.0f time%s)\n", g_db.str + g_db.cell[ci].name, sub[ci] * inst[ci], own[ci], inst[ci], inst[ci] == 1 ? "" : "s"); }
+        free(own); free(sub);
+    }
     return 0;
 }
 
@@ -3785,6 +3832,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--via") && k + 1 < argc) { if (nvia == MAXSHL) die("too many --via"); vias[nvia++] = argv[++k]; }
         else if (!strcmp(a, "--label") && k + 1 < argc) { if (nlabarg == MAXSHL) die("too many --label"); labs[nlabarg++] = argv[++k]; }
         else if (!strcmp(a, "--label-depth") && k + 1 < argc) { char *e; k++; if (!strcmp(argv[k], "all")) g_label_depth = -1; else { g_label_depth = strtol(argv[k], &e, 10); if (*e || e == argv[k] || g_label_depth < 0) die("--label-depth must be a whole number, 0 or more, or all"); } }
+        else if (!strcmp(a, "--label-skip") && k + 1 < argc) { if (g_nskip == MAXSKIP) die("too many --label-skip (at most %d; a * in the name takes many cells at once)", MAXSKIP); if (!argv[k + 1][0]) die("--label-skip needs the name of a cell"); g_skip[g_nskip++] = argv[++k]; }
         else if (!strcmp(a, "--net") && k + 1 < argc) { if (nnet == 64) die("too many --net"); asked[nnet++] = argv[++k]; }
         else if (!strcmp(a, "--labels") && k + 1 < argc) labfile = argv[++k];
         else if (!strcmp(a, "--labels-scale") && k + 1 < argc) { labscale = atol(argv[++k]); if (labscale < 1) die("--labels-scale must be a positive whole number"); }
@@ -3797,19 +3845,24 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--box")) g_box_mode = 1;
         else if (!strcmp(a, "--jobs") && k + 1 < argc) jobs = atoi(argv[++k]);
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
-            printf("nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]]\n"
+            printf("nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--label-skip CELL]... [--labels FILE [--labels-scale N]]\n"
                    "     [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]\n"
-                   "nets OUT.odb --texts      the text the index holds\n"
+                   "nets OUT.odb --texts      the text the index holds, and the cells with the most of it\n"
+                   "--label-skip CELL: the text in this cell and in everything it places is not taken as names (* = any run of letters).\n"
                    "The first line printed is the answer: PASS, FAIL with the numbers, or NOT CHECKED. Exit code 0, 1, 2.\n"
                    "short = two names on one piece of connected metal; open = one name on separate pieces; floating label = a text on no shape of its metal.\n"
                    "The comment at the top of nets.c says more; python3 nets.py check LAYOUT --out DIR ... does every step and draws a page.\n");
             return 0;
         }
-        else if (a[0] == '-' && a[1] == '-') die("unknown option %s (--help lists them)", a);
+        else if (a[0] == '-' && a[1] == '-') {
+            static const char *const val[] = {"--metal", "--via", "--label", "--label-depth", "--label-skip", "--net", "--labels", "--labels-scale", "--report", "--limit", "--follow-max", "--jobs", NULL};
+            for (int z = 0; val[z]; z++) if (!strcmp(a, val[z])) die("%s needs a value after it", a);
+            die("unknown option %s (--help lists them)", a);
+        }
         else if (!in) in = a; else die("too many arguments");
     }
     if (in && texts) return list_texts(in);
-    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]");
+    if (!in || !nmetal) die("usage: nets OUT.odb --texts | nets OUT.odb --metal NAME=L/D ... --via NAME=L/D:LOWER:UPPER ... --label L/T=METAL ... [--label-depth N|all] [--label-skip CELL]... [--labels FILE [--labels-scale N]] [--net NAME]... [--follow-max N] [--limit N|all] [--report FILE] [--brief] [--stats] [--box] [--jobs N]");
     if (jobs <= 0) { long ncpu = sysconf(_SC_NPROCESSORS_ONLN); jobs = ncpu > 0 ? (int)ncpu : 1; }
     g_jobs = jobs; g_keep_max = PAIR_KEEP_MAX / (u64)jobs; g_th = xcalloc((size_t)jobs, sizeof(Th)); for (int k = 0; k < jobs; k++) { g_th[k].q.db = &g_db; g_th[k].solo = NOCELL; }
     double t0 = now();
@@ -3961,8 +4014,14 @@ int main(int argc, char **argv) {
         u64 ncell = g_db.h->ncell; g_t0 = xcalloc(ncell + 1, sizeof(u64)); g_tneed = xcalloc(ncell ? ncell : 1, 1);
         for (u64 k = 0; k < g_db.ntxt; k++) { if (g_db.txt[k].cell >= ncell || (k && g_db.txt[k].cell < g_db.txt[k - 1].cell)) die("the text in the index is damaged"); g_t0[g_db.txt[k].cell + 1]++; }
         for (u64 k = 0; k < ncell; k++) g_t0[k + 1] += g_t0[k];
+        if (g_nskip) {
+            g_tskip = xcalloc(ncell ? ncell : 1, 1); g_tneed0 = xcalloc(ncell ? ncell : 1, 1); g_thit = xcalloc(ncell ? ncell : 1, 1);
+            for (u64 k = 0; k < ncell; k++) { const char *nm = g_db.str + g_db.cell[k].name; for (int j = 0; j < g_nskip; j++) if (glob_is(g_skip[j], nm)) { g_tskip[k] = 1; g_skipn[j]++; } }
+            for (int j = 0; j < g_nskip; j++) if (!g_skipn[j]) die("--label-skip %s: no cell has this name (nets OUT.odb --texts lists the cells with the most text; * stands for any run of letters)", g_skip[j]);
+        }
         static i64 st[65][3];
         if (text_need((u32)g_db.h->top, 0)) text_walk((u32)g_db.h->top, 0, st);
+        if (g_nskip) for (u64 k = 0; k < ncell; k++) if (g_thit[k]) { const char *nm = g_db.str + g_db.cell[k].name; for (int j = 0; j < g_nskip; j++) if (glob_is(g_skip[j], nm)) g_skiph[j]++; }
         if (g_ntlb) { if (nlb + g_ntlb > clb) { clb = nlb + g_ntlb; lb = xrealloc(lb, sizeof(Label) * clb); } memcpy(lb + nlb, g_tlb, sizeof(Label) * g_ntlb); nlb += g_ntlb; free(g_tlb); }
     }
     if (g_rep) {      /* the level of the blocks: below the cells that all the labels under them have in common (a top cell that wraps one cell is passed through) */

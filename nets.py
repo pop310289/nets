@@ -10,8 +10,11 @@ The short way: one command that compiles nets (once), builds the index, checks, 
   --out DIR    gets report.txt (what nets printed), found.txt (the same for a program), page.html, notes.json (see --notes below);
                with --net they are report.net.txt, found.net.txt and page.net.html, so the page of the whole layout stays;
                also the index (layout.odb) and the two programs (bin/), which are made again only when their source is newer
-  @FILE        take options from FILE, as many per line as you like (# starts a remark): the layers of a process go there once
-  everything else is handed to nets: --label-depth, --labels, --net, --follow-max, --limit, --jobs ...
+  @FILE        take options from FILE, as many per line as you like (a # at the start of a line or after a blank starts a remark):
+               the layers of a process go there once
+  everything else is handed to nets: --label-depth, --label-skip, --labels, --net, --follow-max, --limit, --jobs ...
+               (--label-skip CELL: the text in this cell and in all it places is not taken as names; * = any run of letters.
+               For memories, pads, standard cells: the names inside them are theirs, not the chip's.)
   --top NAME   the top cell, when more than one cell is placed by no other (without it the builder picks one and check says which)
   --cc CC      the C compiler (default: $CC, cc, gcc).  --title TEXT, --max-views, --per-finding, --max-causes: as below.
   It prints the answer of nets (PASS / FAIL and the numbers) and where the files are. Exit code: that of nets (0 nothing wrong,
@@ -112,7 +115,7 @@ def between(row):
 
 # the least number of fields of each kind of record (the kind itself counted)
 NEED = {'unit': 2, 'top': 2, 'layer': 6, 'extent': 5, 'short': 3, 'open': 3, 'net': 6, 'float': 5, 'more': 4, 'summary': 4, 'label': 6, 'group': 7, 'gap': 9, 'touch': 5, 'nogap': 3,
-        'skip': 4, 'novia': 8, 'moregroups': 2, 'shortwith': 9, 'chain': 6, 'cp': 11, 'chainmore': 2, 'own': 26, 'two': 5, 'blocklevel': 3, 'block': 6, 'view': 5, 'r': 7, 'p': 11, 'viewend': 3, 'noview': 2}
+        'skip': 4, 'leftout': 4, 'novia': 8, 'moregroups': 2, 'shortwith': 9, 'chain': 6, 'cp': 11, 'chainmore': 2, 'own': 26, 'two': 5, 'blocklevel': 3, 'block': 6, 'view': 5, 'r': 7, 'p': 11, 'viewend': 3, 'noview': 2}
 
 
 def read_report(path):
@@ -175,6 +178,8 @@ def read_report(path):
                     raise ValueError('an owner record is not whole')
             elif k == 'nolabels':
                 rep['nolabels'] = True
+            elif k == 'leftout':
+                rep.setdefault('leftout', []).append((r[1], int(r[2]), int(r[3])))
             elif k == 'summary':
                 rep['summary'] = [int(v) for v in r[1:4]]
             elif k == 'two':
@@ -566,8 +571,8 @@ class Page:
         soft = tot['alias'] + tot['local']
         LAST['hint'] = ''
         if own and soft * 5 >= len(own) * 4:
-            LAST['hint'] = '%d%% of the findings are about names of cells, not of the chip: text from every level was taken as a name. Take the text of the upper levels only (--label-depth N) or give the names in a file (--labels).' % round(100.0 * soft / len(own))
-            say.append('<b>%d%% of the findings are about names of cells, not of the chip</b>: text from every level was taken as a name. To check the nets of the chip itself, take the text of the upper levels only (nets --label-depth N), or give the names in a file (--labels).' % round(100.0 * soft / len(own)))
+            LAST['hint'] = '%d%% of the findings are about names of cells, not of the chip: text from every level was taken as a name. Leave out the cells that carry names of their own (--label-skip CELL, * = any run of letters), take the text of the upper levels only (--label-depth N), or give the names in a file (--labels).' % round(100.0 * soft / len(own))
+            say.append('<b>%d%% of the findings are about names of cells, not of the chip</b>: text from every level was taken as a name. To check the nets of the chip itself, leave out the cells that carry names of their own, such as memories, pads and standard cells (nets --label-skip CELL; nets OUT.odb --texts lists the cells with the most text), take the text of the upper levels only (--label-depth N), or give the names in a file (--labels).' % round(100.0 * soft / len(own)))
         if not ext or ext[2] <= ext[0] or ext[3] <= ext[1]:
             return '<div class="over"><ul class="say">%s</ul></div>' % ''.join('<li>%s</li>' % x for x in say)
         x0, y0, x1, y1 = ext
@@ -676,6 +681,9 @@ class Page:
             notes.append('<b>%d places have no picture</b>: in a finding the %d places to look at first get one (--per-finding N draws more).' % (self.left_out, self.per))
         if self.capped:
             notes.append('<b>%d places have no picture</b>: nets writes the shapes of a limited number of places per run. Ask for fewer nets at a time (--net NAME).' % self.capped)
+        lo = [x for x in rep.get('leftout', ()) if x[1]]
+        if lo:
+            notes.append('<b>Not every text was taken as a name</b>: the text in these cells and in all they place was left out (--label-skip): %s. What is wrong inside them, or between a name of theirs and the rest, is not on this page.' % ', '.join('%s (%s)' % (esc(x[0]), pl(x[1], 'cell')) for x in lo))
         if not rep['findings']:
             notes.append('Nothing was checked: give nets the text that names the nets (--label LAYER/TYPE=METAL; nets OUT.odb --texts shows the text there is).' if rep.get('nolabels') else 'Nothing to show: no short, no open, no floating label.')
         unit = '%g layout units = 1 um' % rep['unit'] if rep['unit'] else 'the length of a layout unit is not known'
@@ -815,8 +823,7 @@ def plain(msg):
 
 class LineArgs(argparse.ArgumentParser):
     def convert_arg_line_to_args(self, line):
-        line = line.strip()
-        return [] if not line or line.startswith('#') else line.split()
+        return re.sub(r'(^|\s)#.*$', '', line).split()          # a remark: from a # at the start of the line or after a blank
 
 
 def build_programs(here, bindir, cc):
@@ -898,9 +905,14 @@ def check_main(argv):
         if not any(x in ('--label', '--labels') for x in rest):
             t = subprocess.run([nets, odb, '--texts'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             raise Bad('no names were given, so nothing can be reported as short or open. Say which text names which metal with --label LAYER/TYPE=METAL (and how deep with --label-depth N), or give a file with --labels. The text in this layout:\n%s' % (t.stdout.strip() or t.stderr.strip() or '(none)'))
-        r = subprocess.run([nets, odb] + rest + ['--report', found], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        r = subprocess.run([nets, odb, '--report', found] + rest, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         if r.returncode == 2 and r.stdout.startswith('NOT CHECKED'):
             t = subprocess.run([nets, odb, '--texts'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            if '--label-skip' in rest:
+                for x in (report, page_path, found):          # nothing of an earlier run may pass for this one
+                    if os.path.exists(x):
+                        os.remove(x)
+                raise Bad('no label is left, so nothing was checked (this is not a pass): --label-skip left out all the text there was. %s\nThe text in this layout:\n%s' % (' '.join(l[2:] for l in r.stdout.splitlines() if l.startswith('! --label-skip')), t.stdout.strip() or plain(t.stderr.strip()) or '(none)'))
             raise Bad('no label was found on the text layers given, so nothing was checked (this is not a pass). The text in this layout:\n%s' % (t.stdout.strip() or plain(t.stderr.strip()) or '(none)'))
         if r.returncode not in (0, 1):
             raise Bad('the check did not run: %s' % plain((r.stderr or r.stdout).strip()[-600:]))
@@ -935,6 +947,7 @@ def check_main(argv):
             print('! ' + ln)
     if LAST['hint']:
         print('! ' + LAST['hint'])
+        print('! the cells with the most text: %s %s --texts' % (nets, odb))
     print('index %s%.1fs, check %.1fs, page %.1fs' % ('(kept) ' if fresh else '', t1 - t0, t2 - t1, time.time() - t2))
     print('report  %s' % report); print('page    %s' % page_path)
     if whole:
