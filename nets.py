@@ -28,14 +28,14 @@ Or step by step:
 FOUND.txt is the file nets writes with --report. PAGE.html is one file with everything inside: it needs no other file and no
 network, and opens straight from the disk. Standard library only; runs with Python 3.6.
 
-When the report covers the whole layout (no --net), the page starts with who has what to mend:
+When the report covers the whole layout (no --net), the page starts with who has what to fix:
   the layout    a picture of the whole layout: every block as a box, and where the findings are (red short, orange open, grey
                 those that are about names of cells only); beside it a few sentences on how the findings are spread
   the blocks    a row for every block (a placement of the first cell, from the top down, below which the names spread out), a row
                 for what lies between blocks and one for what is above them (first where the top meets a block, then where
-                two blocks meet, then the top alone, then the inside of a block), with the number of different things to mend and of
+                two blocks meet, then the top alone, then the inside of a block), with the number of different things to fix and of
                 findings, the place to look at first, and a column "Analysis" that is empty
-  what to mend  the findings put together: the same cell with the same two names at the same points is one thing, however often
+  what to fix  the findings put together: the same cell with the same two names at the same points is one thing, however often
                 the cell is placed. Each has an id that stays the same from run to run, its kind, the blocks it is found in (an open
                 that a cell has inside itself is counted in every block the cell is placed in) and
                 its cell; kind and block can be ticked in the heads of the table to keep some (clicking a row of the block table
@@ -48,6 +48,7 @@ pieces than it has texts, that is the same text of a cell placed many times; the
 --notes FILE is where the analysis goes: a JSON file {id: {"note": ..., "owner": ..., "status": ...}}, the ids being those of the
 table ("block:NAME" for a block). When the file is not there it is written with every id and what it stands for; when it is, its
 notes are shown in the column, it is completed with the ids of this run, and ids no longer found are kept and marked.
+The column can be written on the page too (the small button in each row); "save notes.json" gives the file to put in its place.
 
 The page is laid out for a desktop screen. On top: the answer and a tile per finding (a small picture and the line to look at first:
 a point contact, a crossing with no via, the smallest gap, the via of a chain), so many findings fit on one screen; the buttons
@@ -431,7 +432,7 @@ class Page:
         return ''.join(o if isinstance(o, str) else '<div class="item"><p>%s</p>%s</div>' % (o[0], o[1]) for o in out), heads
 
     def summary(self, notes):
-        """the owners: who has what to mend. Returns (html, {finding number: its row in the table}, the list of things to mend)"""
+        """the owners: who has what to fix. Returns (html, {finding number: its row in the table}, the list of things to fix)"""
         own = self.rep['own']
         if not own:
             return '', {}, []
@@ -490,8 +491,9 @@ class Page:
         rest = sorted((x for x in roworder if x not in fixed), key=lambda x: (-(len(rows[x]['short'][1]) + len(rows[x]['open'][1])), -(rows[x]['short'][0] + rows[x]['open'][0]), -rows[x]['local'][0], x))
         def note(key):
             v = notes.get(key) or {}
-            txt = ''.join('<i class="%s">%s</i> ' % (c, esc(v[k])) for k, c in (('status', 'st'), ('owner', 'ow')) if v.get(k))
-            return '%s%s' % (txt, esc(v.get('note', '')))
+            tx = lambda x: '' if x is None else x if isinstance(x, str) else str(x)
+            txt = ''.join('<i class="%s">%s</i> ' % (c, esc(tx(v[k]))) for k, c in (('status', 'st'), ('owner', 'ow')) if tx(v.get(k)))
+            return '%s%s' % (txt, esc(tx(v.get('note'))))
         def cnt(v):
             return '<td class="num">%s</td>' % ('%d <span class="of">in %d</span>' % (len(v[1]), v[0]) if v[0] else '')
         def where(co):
@@ -500,7 +502,7 @@ class Page:
             return '%s in %s, %sat %s' % (esc(' + '.join(c['names'][:3]) + (' ...' if c['nn'] > 3 else '')), esc(c['cell']), esc(metal) + ' ' if metal else '', self.pt(x, y))
         body = []
         # the table shows 8 rows of what lies between blocks, what is above them, and 12 blocks; the rest opens with a click. At most 300 rows are written:
-        # 100 between and 200 others, those with the most to mend
+        # 100 between and 200 others, those with the most to fix
         btw = [x for x in fixed if between(x)]; oth = [x for x in fixed if not between(x)] + rest; listed = btw[:100] + oth[:200]
         for row in listed:
             r = rows[row]; best = r['best']; extra = (btw.index(row) >= 8) if between(row) else (row in rest and rest.index(row) >= 12)
@@ -508,9 +510,9 @@ class Page:
                 ' extra' if extra else '', esc(row), esc(row), cnt(r['short']), cnt(r['open']), cnt(r['alias']), cnt(r['local']), where(best) if best else '', esc('block:' + row), note('block:' + row)))
         hidden = sum(1 for x in body if x.startswith('<tr class="blk extra"')); cut = len(fixed + rest) - len(listed)
         more = '<p class="note morerows">%d more rows are in the table (%d of them between blocks); <a href="#" id="allrows">show them</a>%s</p>' % (
-            hidden, max(len(btw[:100]) - 8, 0), ' (%d rows with less to mend are left out)' % cut if cut else '') if hidden or cut else ''
+            hidden, max(len(btw[:100]) - 8, 0), ' (%d rows with less to fix are left out)' % cut if cut else '') if hidden or cut else ''
         self.blockrows = listed
-        t1 = ('<table class="sumt"><thead><tr><th>Block (a placement of %s), or between which</th><th title="one placement of a cell has two of its names on one piece of metal. Counted: different things to mend (the same cell, points and names), in how many findings">Short</th>'
+        t1 = ('<table class="sumt"><thead><tr><th>Block (a placement of %s), or between which</th><th title="one placement of a cell has two of its names on one piece of metal. Counted: different things to fix (the same cell, points and names), in how many findings">Short</th>'
               '<th title="a name on separate pieces, each with a text of its own">Open</th><th title="names of different cells on one piece of metal: this may be one net seen from several cells, each calling it by its own name">One net, several names?</th>'
               '<th title="a name on more separate pieces than it has texts is the same text of a cell placed many times: it belongs to the cell, not to the chip. Opens of such a name are counted here and not as open">Names of a cell</th><th>Look first</th><th>Analysis</th></tr></thead><tbody>%s</tbody></table>%s' % (esc(self.rep.get('blockcell') or 'the top cell'), ''.join(body), more))
         pri = lambda c: 0 if any('what is above the blocks' in x for x in c['rows']) else 1 if any(between(x) for x in c['rows']) else 2 if 'above the blocks' in c['rows'] else 3
@@ -540,12 +542,13 @@ class Page:
                                                                              ' More about it: <a href="#f%d" class="go">the card of the finding</a>.' % c['num'] if c['num'] else ''))
                 self.ccards.append('<details class="card" id="%s" data-k="%s"><summary><h2>%s %s%s</h2><span class="sum">%d finding%s</span></summary><div class="body">%s</div></details>' % (
                     target, c['cls'], what, names, ' in %s' % cell if c['cls'] in ('short', 'open') or c.get('case') else '', c['count'], '' if c['count'] == 1 else 's', ''.join(body)))
+            c['target'] = target; c['at'] = at; c['xy'] = (src['two']['x'], src['two']['y']) if src['two'] else (src['x'], src['y'])
             self.ctiles.append('<a class="tile%s" href="#%s" data-k="%s" data-b="%s" title="%s">%s<span class="tx"><b>%s %s</b><span class="ln">%s%s</span><span class="ln">%d finding%s, %s%s</span></span></a>' % (
                 ' xr' if k >= 40 else '', target, c['cls'], esc('\x1f'.join(kinds + sorted(x for x in c.get('touch', ()) if x not in kinds))), esc(c['id']), '<span class="thumb">%s</span>' % small if small else '', what, names, cell, '', c['count'], '' if c['count'] == 1 else 's', esc(kinds[0]), ' and %d more' % (len(kinds) - 1) if len(kinds) > 1 else ''))
             crow.append('<tr%s data-k="%s" data-b="%s"><td class="id">%s</td><td>%s</td><td>%s</td><td>%s%s</td><td>%s</td><td class="num">%d</td><td>%s <a href="#%s" class="go">card</a></td><td class="an" data-id="%s">%s</td></tr>' % (
                 ' class="xr"' if k >= 20 else '', c['cls'], esc('\x1f'.join(kinds + sorted(x for x in c.get('touch', ()) if x not in kinds))), c['id'], what, blk, cell, ' <span class="of">top cell</span>' if not c['depth'] and c['cls'] in ('short', 'open') else '', names, c['count'], at, target, c['id'], note(c['id'])))
         left = len(rank) - len(crow)
-        t2 = ('<details class="causes" open><summary>What to mend: %s and %s, out of %s (the same cell, points and names in many placements is one)</summary>'
+        t2 = ('<details class="causes" open><summary>What to fix: %s and %s, out of %s (the same cell, points and names in many placements is one)</summary>'
               '<p class="note fcount" id="fcount"></p><table class="sumt" id="mend"><thead><tr><th>id</th><th class="fh" data-f="k">kind</th><th class="fh" data-f="b">block</th><th>cell</th><th>names</th><th>findings</th><th>an example</th><th>Analysis</th></tr></thead><tbody>%s</tbody></table>%s</details>' % (
                   pl(sum(1 for c in rank if c['cls'] == 'short'), 'different short'), pl(sum(1 for c in rank if c['cls'] == 'open'), 'different open'), pl(len(own), 'finding'), ''.join(crow), ('<p class="note morerows" id="morem">%d more are in the table; <a href="#" id="allmend">show them</a></p>' % (len(crow) - 20) if len(crow) > 20 else '') + ('<p class="note">%d more are not listed (--max-causes N lists more)</p>' % left if left else '')))
         return self.overview(rows, rank, cls_of) + t1 + t2, of, rank
@@ -558,16 +561,32 @@ class Page:
             tot[c['cls']] += c['count']
         ns, no = rep['summary'][:2]; things = {'short': sum(1 for c in rank if c['cls'] == 'short'), 'open': sum(1 for c in rank if c['cls'] == 'open')}
         say = []
-        say.append('<b>%s</b>: %d are a cell with two of its own names on one piece of metal (<b>%s to mend</b>); %d are names of different cells on one piece, or names that differ in case only, which may be one net under several names.' % (pl(ns, 'short finding'), tot['short'], pl(things['short'], 'different thing'), ns - tot['short']))
-        say.append('<b>%s</b>: %d are a name on separate pieces that each have a text of their own (%d of them inside one placement of a cell); %d are the same text of a cell placed many times, a name of the cell.' % (
+        soft_s = ns - tot['short']
+        nfl = rep['summary'][2] if len(rep['summary']) > 2 else 0
+        first = '<b>To fix: %s and %s%s.</b>' % (pl(things['short'], 'short'), pl(things['open'], 'open'), ', and %s (a text on no metal)' % pl(nfl, 'floating label') if nfl else '')
+        if not things['short'] and not things['open']:
+            first = '<b>No short and no open to fix was found%s.</b>' % ('; %s (a text on no metal) to fix' % pl(nfl, 'floating label') if nfl else '')
+        if soft_s:
+            first += ' To confirm, not to fix: %s where two names of different cells are on one piece of metal, which is often one net with two names.' % pl(soft_s, 'more short finding' if things['short'] else 'short finding')
+        if tot['local']:
+            first += ' To pass over: %s about a name that a cell carries in every placement, a name of the cell and not of the chip.' % pl(tot['local'], 'open finding')
+        todo = [c for c in rank if c['cls'] in ('short', 'open') and c.get('target')]
+        if todo:          # what they are, each a link to its card
+            first += '<span class="todo">' + ''.join('<span class="ln"><span class="pn %s">%d</span> <span class="tag %s">%s</span> <a href="#%s" class="go">%s</a> %s%s</span>' % (
+                c['cls'], i + 1, c['cls'], c['cls'].upper(), c['target'], esc(' + '.join(c['names'][:2])), c['at'], ', %d findings' % c['count'] if c['count'] > 1 else '') for i, c in enumerate(todo[:6])) + (
+                '<span class="ln">and %d more in the table below</span>' % (len(todo) - 6) if len(todo) > 6 else '') + (
+                '<span class="ln">%d more are not listed on this page (--max-causes N lists more)</span>' % (things['short'] + things['open'] - len(todo)) if things['short'] + things['open'] > len(todo) else '') + '</span>'
+        say.append(first)
+        say.append('<b>Short</b> = two names joined on one piece of metal. Of %s, %d: a cell joins two names of its own (<b>%s to fix</b>); %d: the two names come from different cells, or differ in case only (one net, several names?).' % (pl(ns, 'short finding'), tot['short'], pl(things['short'], 'different thing'), soft_s))
+        say.append('<b>Open</b> = one name on pieces of metal that do not touch. Of %s, %d: each piece has a text of its own (%d of them inside one placement of a cell); %d: the same text of a cell placed many times (a name of the cell).' % (
             pl(no, 'open finding'), tot['open'], sum(1 for o in own if o['kind'] == 'open' and o['two']), tot['local']))
         bad = [(len(rows[x]['short'][1]) + len(rows[x]['open'][1]), rows[x]['short'][0] + rows[x]['open'][0], x) for x in rows]; bad = sorted((b for b in bad if b[0]), key=lambda b: (0 if 'what is above the blocks' in b[2] else 1 if between(b[2]) else 2 if b[2] == 'above the blocks' else 3, -b[0], -b[1], b[2]))
         allbad = tot['short'] + tot['open']
         if bad and allbad:
-            say.append('<b>Where</b>: ' + '; '.join('%s %s in %s (%d%%)' % (esc(x), pl(n, 'thing'), pl(f, 'finding'), min(round(100.0 * f / allbad), 100)) for n, f, x in bad[:4]) + ('; %d more have some' % (len(bad) - 4) if len(bad) > 4 else '') + '. %d of %d blocks have none.' % (max(len(rep['blocks']) - sum(1 for b in bad if not between(b[2]) and b[2] != 'above the blocks'), 0), len(rep['blocks'])) if rep['blocks'] else '.')
+            say.append('<b>Where</b>: ' + '; '.join('%s %s in %s (%d%%)' % (esc(x), pl(n, 'thing'), pl(f, 'finding'), min(round(100.0 * f / allbad), 100)) for n, f, x in bad[:4]) + ('; %d more have some' % (len(bad) - 4) if len(bad) > 4 else '') + ('. %d of %d blocks have none.' % (max(len(rep['blocks']) - sum(1 for b in bad if not between(b[2]) and b[2] != 'above the blocks'), 0), len(rep['blocks'])) if rep['blocks'] else '.'))
         rep_ = [c for c in rank if c['cls'] in ('short', 'open') and c['count'] > 1][:3]
         if rep_:
-            say.append('<b>Most repeated</b>: ' + '; '.join('%s in cell %s, %d placements' % (esc(' + '.join(c['names'][:2])), esc(c['cell']), c['count']) for c in rep_) + '. Mending the cell mends every placement.')
+            say.append('<b>Most repeated</b>: ' + '; '.join('%s in cell %s, %d placements' % (esc(' + '.join(c['names'][:2])), esc(c['cell']), c['count']) for c in rep_) + '. Fixing the cell fixes every placement.')
         soft = tot['alias'] + tot['local']
         LAST['hint'] = ''
         if own and soft * 5 >= len(own) * 4:
@@ -596,15 +615,28 @@ class Page:
         for name, b in sorted(rep['blocks'], key=lambda nb: -(nb[1][2] - nb[1][0]) * (nb[1][3] - nb[1][1])):
             r = rows.get(name); n = (len(r['short'][1]), len(r['open'][1])) if r else (0, 0)
             bx = (b[0] - x0) * sx; by = (y1 - b[3]) * sy; bw = (b[2] - b[0]) * sx; bh = (b[3] - b[1]) * sy
-            out.append('<rect class="mb%s" data-b="%s" x="%.1f" y="%.1f" width="%.1f" height="%.1f"><title>%s: %d things to mend as short, %d as open</title></rect>' % (' has' if n[0] or n[1] else '', esc(name), bx, by, max(bw, 1), max(bh, 1), esc(name), n[0], n[1]))
+            out.append('<rect class="mb%s" data-b="%s" x="%.1f" y="%.1f" width="%.1f" height="%.1f"><title>%s: %d things to fix as short, %d as open</title></rect>' % (' has' if n[0] or n[1] else '', esc(name), bx, by, max(bw, 1), max(bh, 1), esc(name), n[0], n[1]))
             short = name.split(' (')[0]
             if named < 24 and bw > 70 and bh > 26 and not short.startswith('@'):
                 named += 1; fs = min(22.0, bw / max(len(short), 6) * 1.5)
                 out.append('<text class="mt" x="%.1f" y="%.1f" font-size="%.1f">%s</text>' % (bx + 5, by + fs + 3, fs, esc(short)))
                 if n[0] or n[1]:
                     out.append('<text class="mn" x="%.1f" y="%.1f" font-size="%.1f">%s</text>' % (bx + 5, by + 2 * fs + 6, fs * 0.85, 'short %d, open %d' % n))
+        pins = [c for c in rank if c['cls'] in ('short', 'open') and c.get('target')][:6]          # the same ones, in the same order, as the list beside the picture
+        spot = []
+        for c in pins:                 # a mark that would lie on an earlier one goes 27 up, or 27 sideways when there is no room above
+            px = min(max((c['xy'][0] - x0) * sx, 15.0), W - 15.0); py = min(max((y1 - c['xy'][1]) * sy, 15.0), H - 15.0); left = px > W * 0.55; py0 = py; k = 0
+            while any(abs(px - q[0]) < 27 and abs(py - q[1]) < 27 for q in spot) and k < 40:
+                k += 1; py -= 27.0
+                if py < 15.0:
+                    py = py0; px += -27.0 if left else 27.0
+            spot.append((px, py, left))
+        for i, c in reversed(list(enumerate(pins))):
+            px, py, left = spot[i]
+            out.append('<a href="#%s" class="go pin %s"><title>%s %s</title><circle cx="%.1f" cy="%.1f" r="13"/><text class="pnum" x="%.1f" y="%.1f">%d</text><text class="plab" x="%.1f" y="%.1f"%s>%s %s</text></a>' % (
+                c['target'], c['cls'], c['cls'].upper(), esc(' + '.join(c['names'][:2])), px, py, px, py + 5, i + 1, px - 18 if left else px + 18, py + 5, ' text-anchor="end"' if left else '', c['cls'].upper(), esc(' + '.join(c['names'][:2]))))
         out.append('</svg>')
-        key = '<p class="cap">Every block is a box (blue outline: it has something to mend; click it to keep its findings). Red = short, orange = open, the stronger the more; grey = findings about names of cells only. %s</p>' % ('Window %s to %s.' % (self.pt(x0, y0), self.pt(x1, y1)))
+        key = '<p class="cap">%sEvery block is a box (blue outline: it has something to fix; click it to keep its findings). Red = short, orange = open, the stronger the more; grey = findings about names of cells only. %s</p>' % ('<b>Numbered marks: what to fix</b>, with the numbers of the list beside the picture. A mark is at one text of the thing, not at the bridge or the break itself: click it for the card, which shows that. ' if pins else '', 'Window %s to %s.' % (self.pt(x0, y0), self.pt(x1, y1)))
         return '<div class="over"><div class="mapbox">%s%s</div><ul class="say">%s</ul></div>' % (''.join(out), key, ''.join('<li>%s</li>' % x for x in say))
 
     def label_table(self, labels, limit=12):
@@ -662,9 +694,10 @@ class Page:
         rep = self.rep; ns, no, nf = rep['summary']; bad = ns or no
         cards = []; tiles = []
         summ, rowof, _ = self.summary(notes or {})
+        notesjson = json.dumps(notes or {}, sort_keys=True).replace('<', '\\u003c')          # for the page, where the notes can be written and saved as a file again
         for n, f in enumerate(rep['findings'], 1):
             c, t = self.card(n, f); cards.append(c)
-            if not self.ctiles or f['kind'] == 'float':          # with the things to mend on the page, the tiles are theirs; a floating label keeps its own
+            if not self.ctiles or f['kind'] == 'float':          # with the things to fix on the page, the tiles are theirs; a floating label keeps its own
                 tiles.append(t.replace('<a class="tile" ', '<a class="tile" data-b="%s" ' % esc(rowof.get(n, '')), 1))
         tiles = self.ctiles + tiles; cards = self.ccards + cards
         if len(self.ctiles) > 40:
@@ -690,7 +723,7 @@ class Page:
         switch = '<label class="unsw" for="un">show layout units instead of um</label>' if rep['unit'] else ''
         nolab = rep.get('nolabels')
         return PAGE % {'title': esc(title), 'cls': 'none' if nolab else 'fail' if bad else 'pass', 'verdict': 'NOT CHECKED' if nolab else 'FAIL' if bad else 'PASS', 'headline': 'there are no labels: nothing can be reported as short or open' if nolab else '%d short, %d open, %d floating label' % (ns, no, nf), 'top': esc(rep['top']), 'unit': esc(unit), 'switch': switch,
-                       'legend': legend, 'notes': ''.join('<p class="warn">%s</p>' % x for x in notes), 'summ': summ, 'tiles': ''.join(tiles), 'cards': ''.join(cards), 'nfind': len(rep['findings']), 'ndrawn': self.drawn, 'defs': ''.join(self.defs)}
+                       'legend': legend, 'notes': ''.join('<p class="warn">%s</p>' % x for x in notes), 'summ': summ, 'tiles': ''.join(tiles), 'cards': ''.join(cards), 'nfind': len(rep['findings']), 'ndrawn': self.drawn, 'defs': ''.join(self.defs), 'notesjson': notesjson}
 
 
 PAGE = """<!DOCTYPE html>
@@ -706,7 +739,7 @@ p{margin:4px 0;overflow-wrap:anywhere}
 .unsw{cursor:pointer;color:#1f55c0;text-decoration:underline;font-size:12px;margin-left:8px}
 .verdict{display:inline-block;padding:1px 9px;border-radius:6px;color:#fff;font-weight:700;margin-right:8px}.fail .verdict{background:#c62828}.pass .verdict{background:#2e7d32}.none .verdict{background:#5b6270}
 .head{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0 0 10px}.head .meta{color:var(--mute);font-size:12px;margin-left:8px}
-.tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:11px;font-weight:700;color:#fff;vertical-align:1px}.tag.short{background:#c62828}.tag.open{background:#b26a00}.tag.float{background:#5b6270}.tag.ok{background:#2e7d32}
+.pn{display:inline-block;width:18px;height:18px;line-height:18px;border-radius:50%%;text-align:center;color:#fff;font-size:11px;font-weight:700}.pn.short{background:#c62828}.pn.open{background:#b26a00}.pin circle{stroke:#fff;stroke-width:2.5}.pin.short circle{fill:#c62828}.pin.open circle{fill:#b26a00}.pin .pnum{fill:#fff;font-size:15px;font-weight:700;text-anchor:middle}.pin .plab{font-size:17px;font-weight:600;fill:#1a1d21;paint-order:stroke;stroke:#fff;stroke-width:5px;stroke-linejoin:round}.pin{cursor:pointer}.an .ed{margin-left:6px;font-size:11px;padding:0 6px;border:1px solid var(--line);border-radius:10px;background:#fff;color:#1f55c0;cursor:pointer}td.an.changed{background:#fff8e1}.nf{display:inline}.nf input{font:inherit;font-size:12px;width:120px;margin-right:4px;padding:1px 4px}.nf input.wide{width:300px}.nf button{font-size:12px;margin-right:4px}#savemsg{font-size:12px;color:var(--mute);margin-left:8px}.todo{display:block;margin:4px 0 2px}.todo .ln{display:block;margin:2px 0}.tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:11px;font-weight:700;color:#fff;vertical-align:1px}.tag.short{background:#c62828}.tag.open{background:#b26a00}.tag.float{background:#5b6270}.tag.ok{background:#2e7d32}
 .legend{display:flex;flex-wrap:wrap;gap:2px 12px;margin-top:6px;font-size:12px;color:var(--mute)}.sw{white-space:nowrap}.sw i{display:inline-block;width:12px;height:9px;margin-right:4px;vertical-align:-1px;opacity:.8}
 .sw i.ln{background:none;border:2px solid;opacity:1}.sw i.pale{background:#8a93a3;opacity:.3}.sw i.redl{height:0;border-top:2px dashed #e00000;vertical-align:3px;opacity:1}
 .warn{background:#fff4e0;border:1px solid #f0c37a;border-radius:6px;padding:1px 8px;font-size:12px;display:inline-block;margin:6px 6px 0 0}.warn b{font-weight:600}.sumt{display:table;width:100%%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);margin:0 0 8px;font-size:12px}.sumt th{background:#eef0f4;padding:4px 8px;white-space:nowrap}.sumt td{padding:3px 8px;border-top:1px solid var(--line);white-space:normal;vertical-align:top}.sumt td.num{white-space:nowrap}.sumt .of{color:var(--mute)}.sumt td.bn{font-weight:600;overflow-wrap:anywhere}.sumt td.id{font-family:ui-monospace,Menlo,monospace;color:var(--mute)}.sumt td.an{min-width:220px;width:26%%;background:#fbfcfe}.sumt td.an:empty::after{content:'\\2014';color:#c3c8d2}.sumt .st{font-style:normal;font-weight:700;color:#16181d;background:#e9edf5;border-radius:4px;padding:0 6px;white-space:nowrap}.sumt .ow{font-style:normal;font-weight:600;color:#1f55c0;white-space:nowrap}.sumt tr.blk{cursor:pointer}.sumt tr.blk:hover td{background:#f3f6fd}.sumt tr.blk.on td{background:#e6eefc}.js .sumt tr.extra{display:none}.js .sumt.all tr.extra{display:table-row}.js #mend:not(.all) tr.xr{display:none}.js .tiles:not(.all) .xr{display:none}.morerows{grid-column:1/-1}.sumt th .fon{display:none;color:#c62828;font-weight:700;margin-left:4px}.sumt th.act .fon{display:inline}.clr{display:none;margin-left:10px;color:#1f55c0;cursor:pointer;text-decoration:underline}.filtered .clr{display:inline}.morerows{display:none}.js .morerows{display:block}details.causes{margin:0 0 8px}.over{display:flex;gap:16px;align-items:flex-start;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0 0 8px}.mapbox{flex:0 0 46%%;max-width:640px;min-width:0}svg.map{display:block;width:100%%;height:auto;max-height:76vh;border:1px solid var(--line);border-radius:6px;background:#fff}ul.say{margin:0;padding-left:18px;flex:1;min-width:0}ul.say li{margin:0 0 7px}.hs{fill:#d32f2f}.ho{fill:#ef8a00}.hn{fill:#8a93a3}.mb{fill:none;stroke:#9aa3b2;stroke-width:1;vector-effect:non-scaling-stroke;pointer-events:all;cursor:pointer}.mb.has{stroke:#1f55c0;stroke-width:1.6}.mb.on{stroke:#111;stroke-width:3;fill:rgba(31,85,192,.08)}.mt{font-family:sans-serif;font-weight:600;fill:#16181d;paint-order:stroke;stroke:#fff;stroke-width:4px;pointer-events:none}.mn{font-family:sans-serif;fill:#1f55c0;paint-order:stroke;stroke:#fff;stroke-width:4px;pointer-events:none}.bk{display:block}.fcount{display:none;margin:0 0 4px}.js .fcount{display:block}th.fh{position:relative}.flt{display:inline-block;margin-left:6px;font-weight:400}.flt>summary{cursor:pointer;color:#1f55c0;list-style:none;display:inline}.flt>summary::-webkit-details-marker{display:none}.flt .box{position:absolute;z-index:5;left:0;top:100%%;background:#fff;border:1px solid var(--line);border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.12);padding:6px 10px;max-height:340px;overflow:auto;min-width:230px;text-align:left}.flt label{display:block;white-space:nowrap;padding:1px 0;cursor:pointer}.flt .lk{color:#1f55c0;cursor:pointer;margin-right:10px;font-size:11px}details.causes>summary{cursor:pointer;font-weight:600;font-size:13px;padding:2px 0 4px}a.go{font-size:11px}.note{color:var(--mute);font-size:12px}
@@ -741,7 +774,7 @@ table{border-collapse:collapse;margin:4px 0;font-size:12px;display:block;overflo
 %(summ)s
 <nav class="tiles">%(tiles)s</nav>
 %(cards)s
-</main><script>
+</main><script type="application/json" id="notes0">%(notesjson)s</script><script>
 (function(){
   document.documentElement.className+=' js';
   var cards=[].slice.call(document.querySelectorAll('details.card')),tiles=[].slice.call(document.querySelectorAll('.tile')),tools=document.getElementById('tools');
@@ -752,6 +785,40 @@ table{border-collapse:collapse;margin:4px 0;font-size:12px;display:block;overflo
       tiles.concat(cards).forEach(function(e){e.classList.toggle('hide',!!k[1]&&(' '+e.dataset.k+' ').indexOf(' '+k[1]+' ')<0);});}));});
   if(fb.length)fb[0].className='on';
   btn('open every card',function(){cards.forEach(function(c){c.open=true;});});btn('close every card',function(){cards.forEach(function(c){c.open=false;});});
+  var N0={};try{N0=JSON.parse(document.getElementById('notes0').textContent)||{};}catch(e){}
+  var LSK='nets-notes:'+location.pathname,ED={};try{ED=JSON.parse(localStorage.getItem(LSK))||{};}catch(e){}
+  var ans=[].slice.call(document.querySelectorAll('td.an[data-id]')),saveb=null,savemsg=null,F3=['status','owner','note'];
+  function sv(x){return x===null||x===undefined?'':String(x);}
+  function base(id){var a=N0[id]||{},v={};F3.forEach(function(k){v[k]=sv(a[k]);});return v;}
+  function same(a,b){return !!a&&!!b&&F3.every(function(k){return sv(a[k])===sv(b[k]);});}
+  function store(){try{localStorage.setItem(LSK,JSON.stringify(ED));}catch(e){}}
+  (function(){var here={};ans.forEach(function(td){here[td.dataset.id]=1;});if(typeof ED!=='object'||ED===null)ED={};
+    Object.keys(ED).forEach(function(id){var e=ED[id];if(!here[id]||!e||!same(e.base,base(id))||same(e,base(id)))delete ED[id];});store();})();
+  function cur(id){return ED[id]?{status:sv(ED[id].status),owner:sv(ED[id].owner),note:sv(ED[id].note)}:base(id);}
+  function paint(td){var v=cur(td.dataset.id);td.textContent='';
+    [['status','st'],['owner','ow']].forEach(function(k){if(v[k[0]]){var i=document.createElement('i');i.className=k[1];i.textContent=v[k[0]];td.appendChild(i);td.appendChild(document.createTextNode(' '));}});
+    td.appendChild(document.createTextNode(v.note));
+    var b=document.createElement('button');b.type='button';b.className='ed';b.textContent=(v.status||v.owner||v.note)?'edit':'write';b.title='write the analysis of this row: status, owner, what you found';b.addEventListener('click',function(){form(td);});td.appendChild(b);
+    td.classList.toggle('changed',!!ED[td.dataset.id]);}
+  function paintAll(id){ans.forEach(function(td){if(!id||td.dataset.id===id)paint(td);});}
+  function state(){var n=Object.keys(ED).length;saveb.textContent=n?'save notes.json ('+n+' changed)':'save notes.json';saveb.className=n?'on':'';
+    if(n)savemsg.textContent=n+' changed, kept in this browser only until you save the file.';else if(savemsg.textContent.indexOf('changed, kept')>0)savemsg.textContent='';}
+  function form(td){var id=td.dataset.id,v=cur(id);td.textContent='';var f=document.createElement('form');f.className='nf';
+    function inp(name,ph){var i=document.createElement('input');i.name=name;i.value=v[name];i.placeholder=ph;f.appendChild(i);return i;}
+    var s=inp('status','status'),o=inp('owner','owner'),n=inp('note','what you found');s.setAttribute('list','stl');n.className='wide';
+    var ok=document.createElement('button');ok.type='submit';ok.textContent='keep';f.appendChild(ok);
+    var no=document.createElement('button');no.type='button';no.textContent='cancel';no.addEventListener('click',function(){paintAll(id);});f.appendChild(no);
+    f.addEventListener('submit',function(e){e.preventDefault();var a=base(id),w={status:s.value.trim(),owner:o.value.trim(),note:n.value.trim()};
+      if(same(w,a))delete ED[id];else{w.base=a;ED[id]=w;}
+      store();paintAll(id);state();});
+    td.appendChild(f);s.focus();}
+  function notesFile(){var out=JSON.parse(JSON.stringify(N0));ans.forEach(function(td){var id=td.dataset.id,o=out[id]||(out[id]={});if(ED[id]||!N0[id]){var v=cur(id);o.status=v.status;o.owner=v.owner;o.note=v.note;}});
+    var keys=Object.keys(out).sort(),sorted={};keys.forEach(function(k){sorted[k]=out[k];});return JSON.stringify(sorted,null,1)+'\\n';}
+  if(ans.length){var dl=document.createElement('datalist');dl.id='stl';['to fix','same net, not a fault','not a fault','not sure'].forEach(function(x){var o=document.createElement('option');o.value=x;dl.appendChild(o);});document.body.appendChild(dl);
+    saveb=btn('save notes.json',function(){var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([notesFile()],{type:'application/json'}));a.download='notes.json';document.body.appendChild(a);a.click();a.remove();
+      savemsg.textContent='notes.json is in your downloads: put it in place of the notes.json of this run and make the page again, and what you wrote is on the page for every reader. Until then it is kept in this browser only.';});
+    saveb.title='the Analysis column of both tables as a file; write into it with the small button in each row';
+    savemsg=document.createElement('span');savemsg.id='savemsg';tools.appendChild(savemsg);paintAll();state();}
   var brow=[].slice.call(document.querySelectorAll('tr.blk')),mrows=[].slice.call(document.querySelectorAll('#mend tbody tr')),sel={k:null,b:null},boxes={k:[],b:[]},fc=document.getElementById('fcount');
   var KN={short:'SHORT',open:'OPEN',alias:'SEVERAL NAMES',local:'NAME OF A CELL'};
   function vals(e,f){return f==='k'?[e.dataset.k]:(e.dataset.b||'').split('\x1f');}
@@ -886,7 +953,7 @@ def check_main(argv):
                 if not isinstance(nt, dict) or not all(isinstance(v, dict) for v in nt.values()):
                     raise ValueError('it must be an object of objects')
             except (OSError, ValueError) as e:
-                raise Bad('cannot read the notes in %s: %s. Mend the file or delete it (it is written anew), then run again' % (npath, e))
+                raise Bad('cannot read the notes in %s: %s. Fix the file or delete it (it is written anew), then run again' % (npath, e))
         nets, table = build_programs(os.path.dirname(os.path.abspath(__file__)), os.path.join(a.out, 'bin'), a.cc)
         odb = os.path.join(a.out, 'layout.odb'); stamp = odb + '.from'; want = '%s\n%d\n%s\n%s\n' % (os.path.abspath(a.layout), os.path.getmtime(a.layout), ','.join(layers), a.top); warn = odb + '.remarks'
         fresh = os.path.exists(odb) and os.path.exists(stamp) and open(stamp).read() == want and os.path.getmtime(odb) >= os.path.getmtime(table)
@@ -968,8 +1035,8 @@ def page_main(argv, quiet=False):
     ap.add_argument('report'); ap.add_argument('page')
     ap.add_argument('--title', default='')
     ap.add_argument('--max-views', type=int, default=300, help='draw at most this many pictures (300)')
-    ap.add_argument('--notes', default='', help='a JSON file with what was found out about a block or a thing to mend, by its id; written with every id when it is not there, kept and completed when it is')
-    ap.add_argument('--max-causes', type=int, default=300, help='list at most this many different things to mend (300)')
+    ap.add_argument('--notes', default='', help='a JSON file with what was found out about a block or a thing to fix, by its id; written with every id when it is not there, kept and completed when it is')
+    ap.add_argument('--max-causes', type=int, default=300, help='list at most this many different things to fix (300)')
     ap.add_argument('--per-finding', type=int, default=4, help='draw at most this many pictures in one finding, the places to look at first (4)')
     a = ap.parse_args(argv)
     try:
